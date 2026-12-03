@@ -149,8 +149,11 @@ function renderPart(
         <React.Fragment key={j}>{renderContent(block)}</React.Fragment>
       ));
     case 'plan':
+      if (part.markdown !== undefined) return <Markdown key={partIndex}>{part.markdown}</Markdown>;
       if (!part.plan.every((e) => e.status === 'completed')) return null;
       return <PlanView key={partIndex} entries={part.plan} isStreaming={false} />;
+    case 'notice':
+      return <div key={partIndex}><strong>{part.title}</strong>{part.description && <p>{part.description}</p>}</div>;
   }
 }
 

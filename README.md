@@ -537,7 +537,7 @@ Inject your own nav items + main-area views into `WorkbenchShell`, and your own 
 
 | Layer | Technology |
 |-------|-----------|
-| Protocol | `@agentclientprotocol/sdk` (ACP TypeScript SDK) |
+| Protocol | `@agentclientprotocol/sdk` ([ACP v1/v2 compatibility and host integration](docs/ACP_COMPATIBILITY.md)) |
 | State Management | Zustand v5 (vanilla store, no React dependency) |
 | UI Framework | React 18 / 19 |
 | Code Editor | Monaco (optional peer dep, used by `FileViewer`) |

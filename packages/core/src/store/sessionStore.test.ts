@@ -38,6 +38,37 @@ beforeEach(() => {
 });
 
 describe('sessionStore — lifecycle', () => {
+  it('keeps acceptance evidence across a disconnect/receipt race without reopening the submission', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 's1', content: [], state: { status: 'pending' } });
+    store.disconnectSubmissions(SID, new Set(['s1']));
+    store.settleSubmission(SID, 's1', { status: 'accepted', receipt: { messageId: 'm1' }, echoed: false });
+    expect(getState().submissions.get('s1')?.state).toEqual({ status: 'disconnected', receipt: { messageId: 'm1' } });
+    expect(getState().foregroundState).toBe('unconfirmed');
+  });
+
+  it('does not mark a different connection submission as disconnected', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 'old', content: [], state: { status: 'pending' } });
+    store.addSubmission(SID, { id: 'new', content: [], state: { status: 'pending' } });
+    store.disconnectSubmissions(SID, new Set(['old']));
+    expect(getState().submissions.get('new')?.state).toEqual({ status: 'pending' });
+  });
+
+  it('does not dismiss pending submissions and removes settled status without changing history', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 's1', content: [], state: { status: 'pending' } });
+    store.dismissSubmission(SID, 's1');
+    expect(getState().submissions.size).toBe(1);
+    store.settleSubmission(SID, 's1', { status: 'failed', error: 'rejected' });
+    store.dismissSubmission(SID, 's1');
+    expect(getState().submissions.size).toBe(0);
+    expect(getState().messages).toEqual([]);
+  });
+
   it('ensureSession creates an empty session and is idempotent', () => {
     sessionStore.getState().ensureSession(SID);
     sessionStore.getState().ensureSession(SID);

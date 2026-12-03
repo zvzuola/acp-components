@@ -6,10 +6,18 @@ import type {
   Implementation,
   InitializeResponse,
   SessionNotification,
-} from '@agentclientprotocol/sdk';
-import type * as V2 from '@agentclientprotocol/sdk/experimental/v2';
+} from '@agentclientprotocol/sdk/unstable';
+import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import type { PromptResult } from '../types';
 
 export type AcpProtocolVersion = 1 | 2;
+
+export interface V2ClientOptions {
+  /** Advertise only the features the host handles. */
+  capabilities?: V2.ClientCapabilities;
+  /** Register host-specific handlers before each v2 connection opens. */
+  configureApp?: (app: V2.ClientApp) => void;
+}
 
 /** The JSON-RPC stream shared by all transports and protocol adapters. */
 export interface AcpWireStream {
@@ -22,7 +30,7 @@ export interface NormalizedInitializeResult {
   agentInfo: Implementation;
   capabilities: AgentCapabilities | null;
   authMethods: AuthMethod[];
-  /** Keep the native response available to callers that need protocol data. */
+  /** Initialization in the public v1-compatible shape. */
   response: InitializeResponse;
   hasSession?: boolean;
 }
@@ -58,6 +66,11 @@ export type ProtocolSessionNotification = {
 export interface ProtocolAdapter {
   readonly version: AcpProtocolVersion;
   readonly signal: AbortSignal;
+  readonly v2?: V2.ClientContext;
+  readonly v2Capabilities?: V2.AgentCapabilities | null;
+  hasPendingPrompt?(sessionId: string): boolean;
+  isSessionRunning?(sessionId: string): boolean;
+  waitUntilIdle?(sessionId: string): Promise<void>;
 
   initialize(
     clientInfo?: Implementation,
@@ -66,7 +79,7 @@ export interface ProtocolAdapter {
 
   newSession(cwd: string, mcpServers?: unknown[]): Promise<unknown>;
   forkSession(sessionId: string, cwd: string, mcpServers?: unknown[]): Promise<unknown>;
-  prompt(sessionId: string, prompt: ContentBlock[]): Promise<unknown>;
+  prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResult>;
   cancel(sessionId: string): Promise<void>;
   listSessions(cursor?: string, cwd?: string): Promise<unknown>;
   resumeSession(sessionId: string, cwd: string, mcpServers?: unknown[], replayFromStart?: boolean): Promise<unknown>;
@@ -84,4 +97,5 @@ export type SessionUpdateHandler = (notification: ProtocolSessionNotification) =
 
 export type PermissionHandler = (
   request: NormalizedPermissionRequest,
+  signal?: AbortSignal,
 ) => Promise<import('@agentclientprotocol/sdk').RequestPermissionResponse>;

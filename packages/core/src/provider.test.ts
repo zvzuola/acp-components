@@ -24,7 +24,7 @@ export interface CapturedClient {
   setPermissionHandler: ReturnType<typeof vi.fn>;
   setStdioTransportFactory: ReturnType<typeof vi.fn>;
   /** The permission handler the provider installed (drives fake requests). */
-  permissionHandler: ((req: any) => Promise<any>) | null;
+  permissionHandler: ((req: any, signal?: AbortSignal) => Promise<any>) | null;
   agentInfo: any;
   capabilities: any;
 }
@@ -201,6 +201,82 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 // Provider wiring (smoke)
 // ---------------------------------------------------------------------------
+
+describe('ACP v2 session updates', () => {
+  it('correlates only user echoes and reports idle independently of pending submissions', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 's', content: [], state: { status: 'pending' } });
+    store.settleSubmission(SID, 's', { status: 'accepted', receipt: { messageId: 'm1' }, echoed: false });
+    update({ sessionUpdate: 'agent_thought', messageId: 'm1', content: [textBlock('Thinking')] });
+    expect(sessionStore.getState().sessions.get(SID)?.submissions.get('s')?.state).toMatchObject({ echoed: false });
+    update({ sessionUpdate: 'user_message_chunk', messageId: 'm1', content: textBlock('Actual user message') });
+    expect(sessionStore.getState().sessions.get(SID)?.submissions.get('s')?.state).toMatchObject({ echoed: true });
+    store.addSubmission(SID, { id: 's2', content: [], state: { status: 'pending' } });
+    update({ sessionUpdate: 'state_update', state: 'running' });
+    update({ sessionUpdate: 'state_update', state: 'requires_action' });
+    expect(sessionStore.getState().sessions.get(SID)?.isStreaming).toBe(true);
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message: 'Model unavailable' } });
+    const data = sessionStore.getState().sessions.get(SID)!;
+    expect(data.isStreaming).toBe(false);
+    expect(data.submissions.get('s2')?.state).toEqual({ status: 'pending' });
+    expect(data.foregroundError).toBe('Model unavailable');
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message: 'Repeated snapshot' } });
+    expect(sessionStore.getState().sessions.get(SID)?.foregroundError).toBe('Model unavailable');
+    provider.destroy();
+  });
+  it('keeps same-ID messages and thoughts separate and patches metadata by key', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    update({ sessionUpdate: 'agent_thought_chunk', messageId: 'shared', content: textBlock('Thinking') });
+    update({ sessionUpdate: 'agent_message', messageId: 'shared', content: [textBlock('Answer')], _meta: { keep: true, remove: 1 } });
+    update({ sessionUpdate: 'user_message', messageId: 'shared', content: [textBlock('Question')] });
+    update({ sessionUpdate: 'agent_message', messageId: 'shared', _meta: { remove: null, added: true } });
+    expect(new Set(getMessages().map((message) => message.id)).size).toBe(3);
+    expect(getMessages()).toMatchObject([
+      { role: 'agent', protocolMessageId: 'shared', parts: [{ type: 'thought' }] },
+      { role: 'agent', protocolMessageId: 'shared', _meta: { keep: true, added: true }, parts: [{ type: 'content' }] },
+      { role: 'user', protocolMessageId: 'shared' },
+    ]);
+    expect(getMessages()[1]._meta).not.toHaveProperty('remove');
+    provider.destroy();
+  });
+
+  it('replaces and removes Markdown plans without removing other timeline entries', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    update({ sessionUpdate: 'agent_message', messageId: 'empty' });
+    update({ sessionUpdate: 'plan_update', plan: { type: 'markdown', planId: 'plan', content: '# First' } });
+    const planMessage = getMessages()[1].id;
+    update({ sessionUpdate: 'plan_update', plan: { type: 'markdown', planId: 'plan', content: '# Second' } });
+    expect(getMessages()[1]).toMatchObject({ id: planMessage, parts: [{ type: 'plan', markdown: '# Second' }] });
+    update({ sessionUpdate: 'plan_removed', planId: 'plan' });
+    expect(getMessages()).toMatchObject([{ protocolMessageId: 'empty' }]);
+    provider.destroy();
+  });
+
+  it('dismisses only the permission cancelled by the agent', async () => {
+    const { provider, client } = await makeProvider();
+    const abort = new AbortController();
+    const request = { sessionId: SID, toolCall: { toolCallId: 'tc' }, options: [] };
+    const cancelled = client.permissionHandler!(request, abort.signal);
+    const remaining = client.permissionHandler!(request);
+    abort.abort();
+    await expect(cancelled).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(sessionStore.getState().sessions.get(SID)?.pendingPermissions).toHaveLength(1);
+    fireClose(client);
+    await expect(remaining).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    provider.destroy();
+  });
+});
 
 describe('createAcpProvider — wiring', () => {
   it('registers the agent in the store and flips ready after init', async () => {

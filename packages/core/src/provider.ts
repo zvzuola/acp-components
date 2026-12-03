@@ -8,6 +8,8 @@ import type { AgentConfig } from './types';
 import type { RequestPermissionResponse, ClientCapabilities, ContentBlock, ToolCallContent } from '@agentclientprotocol/sdk';
 import type { PermissionRequest } from './types';
 import type { ProtocolSessionNotification } from './protocol';
+import { toLegacyConfigOptions } from './protocol/v2/adapter';
+import { mergeMetadata } from './protocol/metadata';
 
 function generateMsgId(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -31,30 +33,6 @@ const BATCH_WINDOW_MS = 16; // ~1 frame at 60 fps — imperceptible delay, align
 /** Check whether a ContentBlock is a plain text block (suitable for batching). */
 function isTextBlock(block: ContentBlock): block is ContentBlock & { type: 'text'; text: string } {
   return block.type === 'text' && !('annotations' in block && block.annotations != null);
-}
-
-function normalizeV2ConfigOptions(value: unknown): import('@agentclientprotocol/sdk').SessionConfigOption[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((option) => {
-    if (!option || typeof option !== 'object') return option;
-    const source = option as Record<string, unknown>;
-    const normalized: Record<string, unknown> = { ...source };
-    if ('configId' in source) {
-      normalized.id = source.configId;
-      delete normalized.configId;
-    }
-    if (Array.isArray(source.options)) {
-      normalized.options = source.options.map((entry) => {
-        if (!entry || typeof entry !== 'object') return entry;
-        const group = entry as Record<string, unknown>;
-        if (!('groupId' in group)) return group;
-        const next: Record<string, unknown> = { ...group, group: group['groupId'] };
-        delete next.groupId;
-        return next;
-      });
-    }
-    return normalized as import('@agentclientprotocol/sdk').SessionConfigOption;
-  });
 }
 
 function normalizeV2ToolCallPatch(raw: Record<string, unknown>): Record<string, unknown> {
@@ -113,6 +91,7 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
   }
   /** 仅持有「有待 flush 文本」的 session，flush 后即移除，避免长期驻留泄漏。 */
   const batchers = new Map<string, SessionBatcher>();
+  const activeForeground = new Map<string, number>();
 
   function makeBatchKey(messageId: string, role: string, batchType: 'content' | 'thought'): string {
     return `${messageId}:${role}:${batchType}`;
@@ -223,44 +202,52 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     if ((notification as ProtocolSessionNotification).protocolVersion === 2) {
       const v2 = notification as Extract<ProtocolSessionNotification, { protocolVersion: 2 }>;
       const raw = v2.update as unknown as Record<string, unknown>;
+      const entity = typeof raw.sessionUpdate === 'string' ? raw.sessionUpdate.replace(/_chunk$/, '') : '';
+      const messageId = JSON.stringify([entity, raw.messageId]);
       switch (raw.sessionUpdate) {
         case 'user_message':
           flushSessionBatcher(sessionId);
-          store.replaceContent(sessionId, String(raw.messageId), 'user', 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
+          store.replaceContent(sessionId, messageId, 'user', 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
           break;
         case 'agent_message':
           flushSessionBatcher(sessionId);
-          store.replaceContent(sessionId, String(raw.messageId), 'agent', 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
+          store.replaceContent(sessionId, messageId, 'agent', 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
           break;
         case 'agent_thought':
           flushSessionBatcher(sessionId);
-          store.replaceThought(sessionId, String(raw.messageId), 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
+          store.replaceThought(sessionId, messageId, 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
           break;
         case 'user_message_chunk':
         case 'agent_message_chunk':
         case 'agent_thought_chunk': {
           flushSessionBatcher(sessionId);
           const role = raw.sessionUpdate === 'user_message_chunk' ? 'user' : 'agent';
-          const messageId = String(raw.messageId);
           const content = raw.content as unknown as ContentBlock;
           if (raw.sessionUpdate === 'agent_thought_chunk') store.appendThought(sessionId, messageId, 'agent', content);
           else store.appendContent(sessionId, messageId, role, content);
           break;
         }
         case 'state_update': {
-          if (raw.state === 'running') store.setIsStreaming(sessionId, true);
+          const current = sessionStore.getState().sessions.get(sessionId)!;
+          let foregroundError: string | undefined;
+          if ((raw.state === 'running' || raw.state === 'requires_action') && !activeForeground.has(sessionId)) {
+            activeForeground.set(sessionId, current.messages.length);
+          }
           if (raw.state === 'idle') {
-            store.setIsStreaming(sessionId, false);
-            if (typeof raw.stopReason === 'string' && raw.stopReason !== 'end_turn') {
-              const messageId = [...(sessionStore.getState().sessions.get(sessionId)?.messages ?? [])]
+            const start = activeForeground.get(sessionId);
+            activeForeground.delete(sessionId);
+            if (start !== undefined && typeof raw.stopReason === 'string' && raw.stopReason !== 'end_turn') {
+              const messageId = current.messages.slice(start)
                 .reverse()
                 .find((message) => message.role === 'agent')?.id;
-              store.setStopReason(sessionId, raw.stopReason as never, messageId);
+              if (messageId) store.setStopReason(sessionId, raw.stopReason as never, messageId);
+              if (raw.stopReason === 'error') {
+                const error = raw.error as { message?: unknown } | undefined;
+                foregroundError = typeof error?.message === 'string' ? error.message : 'Agent work failed';
+              }
             }
           }
-          // Permission/action waits are still part of the foreground turn.
-          // Keep the session busy so queued prompts cannot overtake it.
-          if (raw.state === 'requires_action') store.setIsStreaming(sessionId, true);
+          store.setForegroundState(sessionId, raw.state === 'idle' || raw.state === 'running' || raw.state === 'requires_action' ? raw.state : 'unknown', foregroundError);
           break;
         }
         case 'tool_call_update': {
@@ -268,6 +255,7 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
           const toolCallId = String(raw.toolCallId);
           const updateData = normalizeV2ToolCallPatch(raw);
           const existing = sessionStore.getState().sessions.get(sessionId)?.pendingToolCalls.get(toolCallId);
+          if ('_meta' in raw) updateData._meta = mergeMetadata(existing?._meta, raw._meta);
           if (existing) store.updateToolCall(sessionId, toolCallId, updateData as Partial<ToolCallState>);
           else store.upsertToolCall(sessionId, {
             toolCallId,
@@ -278,6 +266,7 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
             locations: Array.isArray(raw.locations) ? raw.locations as unknown as ToolCallState['locations'] : [],
             rawInput: raw.rawInput ?? null,
             rawOutput: raw.rawOutput ?? null,
+            _meta: updateData._meta as ToolCallState['_meta'],
           });
           break;
         }
@@ -295,10 +284,12 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
           store.appendToolCallContent(sessionId, String(raw.toolCallId), raw.content as unknown as ToolCallContent);
           break;
         case 'plan_update': {
-          const plan = raw.plan as { type?: string; entries?: unknown[] } | undefined;
-          if (plan?.type === 'items' && typeof (plan as { planId?: unknown }).planId === 'string') {
+          const plan = raw.plan as { type: string; planId: string; entries?: import('./types').PlanEntry[]; content?: string; path?: string | null };
+          if (plan?.type === 'items' || plan?.type === 'markdown') {
             flushSessionBatcher(sessionId);
-            store.upsertPlan(sessionId, (plan as { planId: string }).planId, (plan.entries ?? []) as unknown as import('@agentclientprotocol/sdk').PlanEntry[]);
+            store.upsertPlan(sessionId, plan.planId, plan.entries ?? [], plan.content, plan.path);
+          } else if (plan?.planId) {
+            store.removePlan(sessionId, plan.planId);
           }
           break;
         }
@@ -314,7 +305,7 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
             ...(Object.prototype.hasOwnProperty.call(raw, 'output') ? { outputBase64: terminal.output?.data ?? null } : {}),
             ...(Object.prototype.hasOwnProperty.call(raw, 'output') ? { outputMeta: terminal.output?._meta ?? null } : {}),
             ...(Object.prototype.hasOwnProperty.call(raw, 'exitStatus') ? { exitStatus: terminal.exitStatus ?? null } : {}),
-            ...(Object.prototype.hasOwnProperty.call(raw, '_meta') ? { _meta: terminal._meta } : {}),
+            ...(Object.prototype.hasOwnProperty.call(raw, '_meta') ? { _meta: mergeMetadata(sessionStore.getState().sessions.get(sessionId)?.terminals.get(terminal.terminalId)?._meta, terminal._meta) } : {}),
           });
           break;
         }
@@ -324,14 +315,20 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
           break;
         }
         case 'config_option_update':
-          store.setConfigOptions(sessionId, normalizeV2ConfigOptions(raw.configOptions));
+          store.setConfigOptions(sessionId, toLegacyConfigOptions(raw.configOptions ?? []) as import('./types').SessionConfigOption[]);
           break;
         case 'available_commands_update':
           store.setAvailableCommands(sessionId, raw.availableCommands as unknown as import('@agentclientprotocol/sdk').AvailableCommand[]);
           break;
-        case 'usage_update':
-          store.setUsage(sessionId, raw as unknown as import('@agentclientprotocol/sdk').UsageUpdate);
+        case 'usage_update': {
+          const previous = sessionStore.getState().sessions.get(sessionId)?.usage;
+          store.setUsage(sessionId, {
+            ...raw,
+            cost: 'cost' in raw ? raw.cost : previous?.cost,
+            _meta: mergeMetadata(previous?._meta, raw._meta),
+          } as unknown as import('./types').UsageUpdate);
           break;
+        }
         case 'session_info_update': {
           const patch: Record<string, string | undefined> = {};
           if ('title' in raw) patch.title = raw.title == null ? undefined : String(raw.title);
@@ -339,11 +336,27 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
           acpStore.getState().updateSession(sessionId, patch);
           break;
         }
+        case 'notice':
+          store.addMessage(sessionId, {
+            id: generateMsgId(), role: 'agent', timestamp: Date.now(),
+            parts: [{ type: 'notice', title: String(raw.title), description: raw.description as string | null | undefined }],
+          });
+          break;
+      }
+      if (typeof raw.messageId === 'string' && (entity === 'user_message' || entity === 'agent_message' || entity === 'agent_thought')) {
+        const message = sessionStore.getState().sessions.get(sessionId)?.messages.find((entry) => entry.id === messageId);
+        if (message && (message.protocolMessageId === undefined || raw.sessionUpdate === entity && '_meta' in raw)) {
+          store.updateMessage(sessionId, messageId, {
+            protocolMessageId: raw.messageId,
+            ...(raw.sessionUpdate === entity ? { _meta: mergeMetadata(message._meta, raw._meta) } : {}),
+          });
+        }
+        if (entity === 'user_message') store.observeSubmissionEcho(sessionId, raw.messageId);
       }
       return;
     }
 
-    const legacyUpdate = update as import('@agentclientprotocol/sdk').SessionUpdate;
+    const legacyUpdate = update as import('@agentclientprotocol/sdk/unstable').SessionUpdate;
     switch (legacyUpdate.sessionUpdate) {
       case 'agent_message_chunk':
         // agent 消息打断 user/thought 的连续性
@@ -444,7 +457,13 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     }
   });
 
+  const unsubClose = client.onClose(() => {
+    for (const sessionId of activeForeground.keys()) sessionStore.getState().setForegroundState(sessionId, 'unconfirmed');
+    activeForeground.clear();
+  });
+
   return () => {
+    unsubClose();
     unsubSession();
     destroyAllBatchers();
   };
@@ -472,10 +491,17 @@ export function createAcpProvider(
     // without scanning every session in the store.
     const pendingPermissionSessions = new Set<string>();
 
-    client.setPermissionHandler((req) => {
+    client.setPermissionHandler((req, signal) => {
       const sessStore = sessionStore.getState();
       return new Promise<RequestPermissionResponse>((resolve) => {
         let settled = false;
+        const dismiss = () => {
+          permissionReq.reject();
+          sessionStore.getState().removePermissionRequest(req.sessionId, permissionReq.id);
+        };
+        const cleanup = () => {
+          signal?.removeEventListener('abort', dismiss);
+        };
         const permissionReq: PermissionRequest = {
           id: `perm_${++permissionIdCounter}`,
           sessionId: req.sessionId,
@@ -487,17 +513,21 @@ export function createAcpProvider(
           resolve: (optionId: string) => {
             if (settled) return;
             settled = true;
+            cleanup();
             resolve({ outcome: { outcome: 'selected', optionId } });
           },
           reject: () => {
             if (settled) return;
             settled = true;
+            cleanup();
             resolve({ outcome: { outcome: 'cancelled' } });
           },
         };
         sessStore.ensureSession(req.sessionId);
         sessStore.addPermissionRequest(req.sessionId, permissionReq);
         pendingPermissionSessions.add(req.sessionId);
+        signal?.addEventListener('abort', dismiss, { once: true });
+        if (signal?.aborted) dismiss();
       });
     });
 
@@ -550,7 +580,7 @@ export function createAcpProvider(
     });
 
     // Connect and initialize
-    await client.connect(config.transport);
+    await client.connect(config.transport, config.v2);
     const mergedCaps = buildCapabilities(config.clientCapabilities);
     const initRes = await client.initialize(config.clientInfo, mergedCaps);
 
@@ -710,9 +740,9 @@ export function createAcpProvider(
     },
     destroy() {
       unsubWorkspace();
+      for (const [, client] of scopedClientRegistry) client.disconnect();
       for (const [, cleanup] of scopedCleanupFns) cleanup();
       scopedCleanupFns.clear();
-      for (const [, client] of scopedClientRegistry) client.disconnect();
       scopedClientRegistry.clear();
       listeners.clear();
       // handlers 自动随闭包释放，无需手动清空

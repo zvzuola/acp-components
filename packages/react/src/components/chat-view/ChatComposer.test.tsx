@@ -21,6 +21,7 @@ function Controlled({
       disabled={rest.disabled}
       placeholder={rest.placeholder}
       isStreaming={rest.isStreaming ?? false}
+      allowSendWhileStreaming={rest.allowSendWhileStreaming}
       value={v}
       onChange={(val) => {
         setV(val);
@@ -32,6 +33,11 @@ function Controlled({
 }
 
 describe('ChatComposer', () => {
+  it('offers send and cancel together for receipt-based foreground work', () => {
+    render(<Controlled initial="follow up" isStreaming allowSendWhileStreaming onCancel={() => {}} />);
+    expect(screen.getByRole('button', { name: /send|发送/i })).toBeDefined();
+    expect(screen.getByRole('button', { name: /cancel|取消/i })).toBeDefined();
+  });
   afterEach(() => {
     // Flush any pending React scheduler microtasks from the auto-resize
     // effect so they do not race past the jsdom teardown (React 19 + jsdom

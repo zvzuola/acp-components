@@ -1,8 +1,10 @@
 export { AcpClient } from './client/AcpClient';
-export type { SessionUpdateHandler, PermissionHandler, StdioTransportFactory, TerminalAuthFactory } from './client/AcpClient';
+export type { SessionUpdateHandler, PermissionHandler, StdioTransportFactory, TerminalAuthFactory, McpServer } from './client/AcpClient';
 export { HttpTransport, WebSocketTransport } from './transport';
 export type { AcpTransport, AcpWireStream, StdioTransportOptions } from './transport';
 export type { AcpProtocolVersion, ProtocolAdapter } from './protocol';
+export type { V2ClientOptions, ProtocolSessionNotification } from './protocol/types';
+export type { PromptResult, PromptReceipt, PromptSubmission, SubmissionState, ForegroundState } from './types';
 export { acpStore, findWorkspaceBySession } from './store/acpStore';
 export { sessionStore } from './store/sessionStore';
 export type { SessionData, SessionStoreState } from './store/sessionStore';

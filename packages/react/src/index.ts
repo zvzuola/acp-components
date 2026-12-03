@@ -86,6 +86,7 @@ export type {
 export { useAcpProvider } from './hooks/useAcpProvider';
 export { useAcpStore } from './hooks/useAcpStore';
 export { useSessionStore } from './hooks/useSessionStore';
+export { useSessionSubmissions, useSessionForegroundState, useSessionForegroundError } from './hooks/useSession';
 export { useSessions } from './hooks/useSessions';
 export { useWorkspaces } from './hooks/useWorkspaces';
 export { useSessionMessages, useSessionIsStreaming, useSessionPlan, useSessionAvailableCommands, useSessionPendingToolCalls, useSessionPendingPermissions, useSessionConfigOptions, useSessionUsage, useSessionQueuedMessages, useSessionTerminals } from './hooks/useSession';

@@ -1,0 +1,133 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as acp from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import { V2Adapter } from './adapter';
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { cleanups.splice(0).forEach((cleanup) => cleanup()); });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function connect(promptHandler: acp.AgentRequestHandlersByMethod['session/prompt'], capabilities: acp.AgentCapabilities = { session: {} }, setup?: (app: acp.AgentApp) => void) {
+  const outgoing = new TransformStream();
+  const incoming = new TransformStream();
+  const app = acp.agent()
+    .onRequest(acp.methods.agent.initialize, () => ({ protocolVersion: 2, info: { name: 'test', version: '1.0.0' }, capabilities }))
+    .onRequest(acp.methods.agent.session.prompt, promptHandler);
+  setup?.(app);
+  const peer = app.connect({ readable: outgoing.readable, writable: incoming.writable });
+  const updates = vi.fn();
+  const permission = vi.fn(async () => ({ outcome: { outcome: 'cancelled' as const } }));
+  const adapter = new V2Adapter({ stream: { readable: incoming.readable, writable: outgoing.writable }, onSessionUpdate: updates, onPermission: permission });
+  cleanups.push(() => { adapter.close(); peer.close(); });
+  const initialized = await adapter.initialize();
+  const notify = (update: acp.SessionUpdate) => peer.client.notify(acp.methods.client.session.update, { sessionId: 's1', update });
+  return { adapter, peer, app, updates, permission, initialized, notify, endIncoming: () => incoming.writable.close() };
+}
+
+describe('v2 SDK integration', () => {
+  it('retains unstable session features and normalizes object capabilities to booleans', async () => {
+    const { adapter, initialized } = await connect(() => ({ messageId: 'm1' }), {
+      session: { fork: {}, prompt: { image: {}, audio: {} }, mcp: { http: {} } },
+    });
+    expect(initialized.capabilities?.sessionCapabilities?.fork).toEqual({});
+    expect(initialized.capabilities?.promptCapabilities).toMatchObject({ image: true, audio: true, embeddedContext: false });
+    expect(adapter.v2Capabilities?.session?.fork).toEqual({});
+  });
+
+  it('resolves insertion while foreground work is still running', async () => {
+    const { adapter, notify } = await connect(() => ({ messageId: 'm1' }));
+    await notify({ sessionUpdate: 'state_update', state: 'running' });
+    await vi.waitFor(() => expect(adapter.isSessionRunning('s1')).toBe(true));
+    await expect(adapter.prompt('s1', [{ type: 'text', text: 'hi' }])).resolves.toEqual({ messageId: 'm1' });
+    expect(adapter.hasPendingPrompt('s1')).toBe(false);
+    expect(adapter.isSessionRunning('s1')).toBe(true);
+    const idle = adapter.waitUntilIdle('s1');
+    await notify({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32603, message: 'model failed' } });
+    await idle;
+    expect(adapter.isSessionRunning('s1')).toBe(false);
+  });
+
+  it('rejects an idle observation on disconnect after a successful receipt', async () => {
+    const { adapter, endIncoming, notify } = await connect(() => ({ messageId: 'm1' }));
+    await notify({ sessionUpdate: 'state_update', state: 'requires_action' });
+    await vi.waitFor(() => expect(adapter.isSessionRunning('s1')).toBe(true));
+    await expect(adapter.prompt('s1', [{ type: 'text', text: 'hi' }])).resolves.toEqual({ messageId: 'm1' });
+    const assertion = expect(adapter.waitUntilIdle('s1')).rejects.toThrow(/closed/);
+    await endIncoming();
+    await assertion;
+  });
+
+  it('keeps concurrent receipts associated with their requests even if idle arrives first', async () => {
+    const first = deferred<acp.PromptResponse>();
+    const started = deferred<void>();
+    const { adapter, notify } = await connect(({ params }) => {
+      if (params.prompt[0] && acp.ContentBlock.isText(params.prompt[0]) && params.prompt[0].text === 'first') {
+        started.resolve();
+        return first.promise;
+      }
+      return { messageId: 'm2' };
+    });
+    await notify({ sessionUpdate: 'state_update', state: 'running' });
+    const firstResult = adapter.prompt('s1', [{ type: 'text', text: 'first' }]);
+    await started.promise;
+    await expect(adapter.prompt('s1', [{ type: 'text', text: 'second' }])).resolves.toEqual({ messageId: 'm2' });
+    const idle = adapter.waitUntilIdle('s1');
+    await notify({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+    await idle;
+    expect(adapter.hasPendingPrompt('s1')).toBe(true);
+    first.resolve({ messageId: 'm1' });
+    await expect(firstResult).resolves.toEqual({ messageId: 'm1' });
+  });
+
+  it('rejects prompt errors without leaking an unhandled completion rejection', async () => {
+    const { adapter } = await connect(() => { throw new acp.RequestError(-32602, 'bad prompt'); });
+    await expect(adapter.prompt('s1', [{ type: 'text', text: 'hi' }])).rejects.toThrow('bad prompt');
+    expect(adapter.hasPendingPrompt('s1')).toBe(false);
+  });
+
+  it('normalizes initial commands and config options without stable parsers stripping them', async () => {
+    const { adapter } = await connect(() => ({ messageId: 'm1' }), { session: {} }, (app) => {
+      app.onRequest(acp.methods.agent.session.new, () => ({
+        sessionId: 's1', configOptions: [{ configId: 'mode', type: 'boolean', name: 'Mode', currentValue: true }],
+        availableCommands: [{ type: 'command', name: 'help', description: 'Help' }],
+      }));
+    });
+    await expect(adapter.newSession('/tmp')).resolves.toMatchObject({
+      configOptions: [{ id: 'mode', currentValue: true }], availableCommands: [{ name: 'help' }],
+    });
+  });
+
+  it('returns from cancel when the notification is sent while foreground work is still running', async () => {
+    const { adapter, notify } = await connect(() => ({ messageId: 'next' }), { session: {} }, (app) => {
+      app.onNotification(acp.methods.agent.session.cancel, () => {});
+    });
+    await notify({ sessionUpdate: 'state_update', state: 'running' });
+    await vi.waitFor(() => expect(adapter.isSessionRunning('s1')).toBe(true));
+    await adapter.cancel('s1');
+    expect(adapter.isSessionRunning('s1')).toBe(true);
+  });
+
+  it('validates MCP capability, duplicate names and absolute stdio paths before sending', async () => {
+    const { adapter } = await connect(() => ({ messageId: 'm1' }), { session: { mcp: { stdio: {} } } });
+    expect(() => adapter.newSession('/tmp', [{ type: 'http', name: 'h', url: 'https://example.com' }])).toThrow(/Unsupported MCP/);
+    expect(() => adapter.newSession('/tmp', [{ name: 's', command: 'npx' }])).toThrow(/absolute path/);
+    expect(() => adapter.newSession('/tmp', [{ name: 's', command: '/bin/a' }, { name: 's', command: '/bin/b' }])).toThrow(/Duplicate MCP/);
+  });
+
+  it('applies the permission tool-call patch before displaying the permission and passes cancellation', async () => {
+    const { adapter: _adapter, peer, permission, updates } = await connect(() => ({ messageId: 'm1' }));
+    permission.mockImplementation(async () => {
+      expect(updates).toHaveBeenCalledWith(expect.objectContaining({ update: expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tc1' }) }));
+      return { outcome: { outcome: 'cancelled' } };
+    });
+    await peer.client.request(acp.methods.client.session.requestPermission, {
+      sessionId: 's1', title: 'Run?', options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      subject: { type: 'tool_call', toolCall: { toolCallId: 'tc1', title: 'Run command' } },
+    });
+    expect(permission).toHaveBeenCalledWith(expect.objectContaining({ toolCall: expect.objectContaining({ toolCallId: 'tc1' }) }), expect.any(AbortSignal));
+  });
+});

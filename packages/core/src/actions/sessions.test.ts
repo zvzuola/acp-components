@@ -20,7 +20,7 @@ import type {
   ForkSessionResponse,
   SessionInfo,
   SessionConfigOption,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 
 /**
  * Minimal fake AcpClient implementing only the methods `sessions.ts` calls.
@@ -82,6 +82,14 @@ describe('createSession', () => {
     const client = makeFakeClient({ newSession: vi.fn().mockResolvedValue(res) });
     await createSession(client as never, AGENT, CWD);
     expect(sessionStore.getState().sessions.get('s2')!.configOptions).toEqual([]);
+  });
+
+  it('stores commands supplied in a v2 setup response', async () => {
+    acpStore.getState().addWorkspace(CWD);
+    const availableCommands = [{ type: 'command', name: 'help', description: 'Help' }];
+    const client = { ...makeFakeClient({ newSession: vi.fn().mockResolvedValue({ sessionId: 'v2', availableCommands }) }), protocolVersion: 2 };
+    await createSession(client as never, AGENT, CWD);
+    expect(sessionStore.getState().sessions.get('v2')?.availableCommands).toEqual(availableCommands);
   });
 });
 

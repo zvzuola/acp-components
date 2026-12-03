@@ -1,11 +1,14 @@
 import { createStore } from 'zustand/vanilla';
-import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, QueuedMessage } from '../types';
+import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, QueuedMessage, ForegroundState, PromptSubmission, SubmissionState } from '../types';
 import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, ToolCallContent } from '@agentclientprotocol/sdk';
 import { generateId } from '../utils/id';
 
 export interface SessionData {
   messages: Message[];
   isStreaming: boolean;
+  foregroundState: ForegroundState;
+  foregroundError: string | null;
+  submissions: Map<string, PromptSubmission>;
   pendingToolCalls: Map<string, ToolCallState>;
   pendingPermissions: PermissionRequest[];
   plan: PlanEntry[];
@@ -30,6 +33,12 @@ export interface SessionStoreState {
   replaceContent: (sessionId: SessionId, messageId: string, role: Message['role'], content: ContentBlock[] | null | undefined) => void;
   replaceThought: (sessionId: SessionId, messageId: string, content: ContentBlock[] | null | undefined) => void;
   setIsStreaming: (sessionId: SessionId, v: boolean) => void;
+  setForegroundState: (sessionId: SessionId, state: ForegroundState, error?: string | null) => void;
+  addSubmission: (sessionId: SessionId, submission: PromptSubmission) => void;
+  settleSubmission: (sessionId: SessionId, id: string, state: SubmissionState) => void;
+  observeSubmissionEcho: (sessionId: SessionId, messageId: string) => void;
+  disconnectSubmissions: (sessionId: SessionId, submissionIds: ReadonlySet<string>) => void;
+  dismissSubmission: (sessionId: SessionId, id: string) => void;
   setStopReason: (sessionId: SessionId, r: StopReason, messageId?: string) => void;
   upsertToolCall: (sessionId: SessionId, tc: ToolCallState) => void;
   updateToolCall: (sessionId: SessionId, id: string, update: Partial<ToolCallState>) => void;
@@ -45,7 +54,7 @@ export interface SessionStoreState {
    */
   rejectAllPermissions: (sessionId: SessionId) => void;
   setPlan: (sessionId: SessionId, entries: PlanEntry[]) => void;
-  upsertPlan: (sessionId: SessionId, planId: string, entries: PlanEntry[]) => void;
+  upsertPlan: (sessionId: SessionId, planId: string, entries: PlanEntry[], markdown?: string, path?: string | null) => void;
   removePlan: (sessionId: SessionId, planId: string) => void;
   setUsage: (sessionId: SessionId, usage: UsageUpdate) => void;
   setConfigOptions: (sessionId: SessionId, configOptions: SessionConfigOption[]) => void;
@@ -64,6 +73,9 @@ function createSessionData(): SessionData {
   return {
     messages: [],
     isStreaming: false,
+    foregroundState: 'idle',
+    foregroundError: null,
+    submissions: new Map(),
     pendingToolCalls: new Map(),
     pendingPermissions: [],
     plan: [],
@@ -359,12 +371,105 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
+  setForegroundState: (sessionId, state, error) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, {
+        ...data, foregroundState: state,
+        isStreaming: state === 'running' || state === 'requires_action',
+        foregroundError: error !== undefined ? error : state === 'running' ? null : data.foregroundError,
+      });
+      return { sessions: next };
+    }),
+
+  addSubmission: (sessionId, submission) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const submissions = new Map(data.submissions);
+      // Keep unresolved/recoverable submissions, but not an unbounded receipt log.
+      for (const [id, record] of submissions) {
+        if (record.state.status === 'completed' || record.state.status === 'accepted' && record.state.echoed) submissions.delete(id);
+      }
+      submissions.set(submission.id, submission);
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
+  settleSubmission: (sessionId, id, state) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      const previous = data?.submissions.get(id);
+      if (!data || !previous) return s;
+      if (previous.state.status === 'disconnected') {
+        if (state.status !== 'accepted') return s;
+        state = { status: 'disconnected', receipt: state.receipt };
+      } else if (state.status === 'accepted') {
+        const messageId = state.receipt.messageId;
+        state = { ...state, echoed: data.messages.some((message) => message.role === 'user' && message.protocolMessageId === messageId) };
+      }
+      const submissions = new Map(data.submissions);
+      submissions.set(id, { ...previous, state });
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
+  observeSubmissionEcho: (sessionId, messageId) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      let submissions: Map<string, PromptSubmission> | undefined;
+      for (const [id, record] of data.submissions) {
+        if (record.state.status === 'accepted' && record.state.receipt.messageId === messageId && !record.state.echoed) {
+          submissions ??= new Map(data.submissions);
+          submissions.set(id, { ...record, state: { ...record.state, echoed: true } });
+        }
+      }
+      if (!submissions) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
+  disconnectSubmissions: (sessionId, submissionIds) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      if (![...submissionIds].some((id) => data.submissions.has(id))) return s;
+      const submissions = new Map(data.submissions);
+      for (const [id, record] of submissions) {
+        if (!submissionIds.has(id)) continue;
+        if (record.state.status === 'pending' || record.state.status === 'accepted' && !record.state.echoed) {
+          submissions.set(id, { ...record, state: { status: 'disconnected', ...(record.state.status === 'accepted' ? { receipt: record.state.receipt } : {}) } });
+        }
+      }
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions, foregroundState: 'unconfirmed', isStreaming: false });
+      return { sessions: next };
+    }),
+
+  dismissSubmission: (sessionId, id) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      const submission = data?.submissions.get(id);
+      if (!data || !submission || submission.state.status === 'pending') return s;
+      const submissions = new Map(data.submissions);
+      submissions.delete(id);
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
   setIsStreaming: (sessionId, v) =>
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
       const next = new Map(s.sessions);
-      next.set(sessionId, { ...data, isStreaming: v });
+      next.set(sessionId, { ...data, isStreaming: v, foregroundState: v ? 'running' : 'idle' });
       return { sessions: next };
     }),
 
@@ -552,13 +657,13 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
-  upsertPlan: (sessionId, planId, entries) =>
+  upsertPlan: (sessionId, planId, entries, markdown, path) =>
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
       const planMessageIndex = data.messages.findIndex((message) =>
         message.parts.some((part) => part.type === 'plan' && part.planId === planId));
-      const planPart = { type: 'plan' as const, plan: entries, planId };
+      const planPart = { type: 'plan' as const, plan: entries, planId, markdown, path };
       const messages = [...data.messages];
       if (planMessageIndex >= 0) {
         const message = messages[planMessageIndex];
@@ -579,12 +684,11 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
-      const messages = data.messages
-        .map((message) => ({
-          ...message,
-          parts: message.parts.filter((part) => !(part.type === 'plan' && part.planId === planId)),
-        }))
-        .filter((message) => message.parts.length > 0);
+      const messages = data.messages.flatMap((message) => {
+        const parts = message.parts.filter((part) => !(part.type === 'plan' && part.planId === planId));
+        if (parts.length === message.parts.length) return [message];
+        return parts.length ? [{ ...message, parts }] : [];
+      });
       const remainingPlans = messages.flatMap((message) => message.parts
         .filter((part): part is Extract<Message['parts'][number], { type: 'plan' }> => part.type === 'plan')
         .map((part) => part.plan));

@@ -539,7 +539,7 @@ workspaces.forEach(ws => console.log(ws.cwd, ws.sessions.size));
 
 | 层级 | 技术 |
 |-------|-----------|
-| 协议 | `@agentclientprotocol/sdk`（ACP TypeScript SDK） |
+| 协议 | `@agentclientprotocol/sdk`（[ACP v1/v2 兼容性与宿主接入](docs/ACP_COMPATIBILITY.md)） |
 | 状态管理 | Zustand v5（vanilla store，无 React 依赖） |
 | UI 框架 | React 18 / 19 |
 | 代码编辑器 | Monaco（可选 peer 依赖，`FileViewer` 使用） |

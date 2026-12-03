@@ -26,7 +26,7 @@ import {
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
   type Stream,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type {
   NormalizedInitializeResult,
   PermissionHandler,
@@ -57,7 +57,7 @@ export class V1Adapter implements ProtocolAdapter {
           title: ctx.params.toolCall?.title ?? 'Permission required',
           toolCall: ctx.params.toolCall,
           options: ctx.params.options,
-        });
+        }, ctx.signal);
       });
     this.connection = app.connect(options.stream);
     this.context = this.connection.agent;

@@ -1,10 +1,10 @@
 import { useCallback, useMemo } from 'react';
 import { useAcpContext } from '../context/AcpContext';
 import { queuePrompt, cancelPrompt, acpStore } from '@acp-components/core';
-import type { SessionId, ContentBlock, PromptResponse } from '@acp-components/core';
+import type { SessionId, ContentBlock, PromptResult } from '@acp-components/core';
 
 export function usePrompt(sessionId: SessionId | null): {
-  send: (contentBlocks: ContentBlock[]) => Promise<PromptResponse | undefined>;
+  send: (contentBlocks: ContentBlock[]) => Promise<PromptResult | undefined>;
   cancel: () => Promise<void>;
 } {
   const { getClient } = useAcpContext();

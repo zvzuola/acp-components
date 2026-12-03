@@ -1,4 +1,4 @@
-import * as acp from '@agentclientprotocol/sdk/experimental/v2';
+import * as acp from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type {
   AgentCapabilities as V1AgentCapabilities,
   AuthMethod as V1AuthMethod,
@@ -6,13 +6,14 @@ import type {
   ContentBlock as V1ContentBlock,
   Implementation,
   InitializeResponse,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type {
   NormalizedInitializeResult,
   NormalizedPermissionRequest,
   PermissionHandler,
   ProtocolAdapter,
   SessionUpdateHandler,
+  V2ClientOptions,
 } from '../types';
 import type { AuthMethodExtension } from '../../types';
 
@@ -20,6 +21,7 @@ export interface V2AdapterOptions {
   stream: acp.Stream;
   onSessionUpdate: SessionUpdateHandler;
   onPermission: PermissionHandler;
+  clientOptions?: V2ClientOptions;
 }
 
 type V2Connection = acp.ClientConnection;
@@ -28,7 +30,6 @@ type V2Context = V2Connection['agent'];
 function normalizeCapabilities(value: acp.AgentCapabilities | undefined): V1AgentCapabilities | null {
   if (!value) return null;
   const session = value.session;
-  const sessionRecord = session as Record<string, unknown> | null | undefined;
   return {
     // v2 `session` itself advertises the required baseline methods. There is
     // no v1 `loadSession` equivalent: replay is selected on session/resume.
@@ -36,10 +37,18 @@ function normalizeCapabilities(value: acp.AgentCapabilities | undefined): V1Agen
       list: session != null ? {} : undefined,
       resume: session != null ? {} : undefined,
       close: session != null ? {} : undefined,
-      delete: sessionRecord?.delete ? {} : undefined,
-      fork: sessionRecord?.fork ? {} : undefined,
+      delete: session?.delete != null ? {} : undefined,
+      fork: session?.fork != null ? {} : undefined,
     },
-    promptCapabilities: session?.prompt as V1AgentCapabilities['promptCapabilities'],
+    promptCapabilities: {
+      image: session?.prompt?.image != null,
+      audio: session?.prompt?.audio != null,
+      embeddedContext: session?.prompt?.embeddedContext != null,
+    },
+    mcpCapabilities: {
+      http: session?.mcp?.http != null,
+      acp: session?.mcp?.acp != null,
+    },
   };
 }
 
@@ -48,21 +57,18 @@ function toLegacyAuthMethods(methods: acp.AuthMethod[] | undefined): (V1AuthMeth
     const common = {
       id: method.methodId,
       name: method.name,
-      description: method.description ?? undefined,
+      description: typeof method.description === 'string' ? method.description : undefined,
       _meta: method._meta,
     };
-    if (method.type === 'terminal') {
+    if (acp.AuthMethod.isTerminal(method)) {
       return {
         type: 'terminal' as const,
         ...common,
         args: method.args,
-        env: (method.env as unknown as Array<{ name: string; value: string }> | undefined)?.reduce<Record<string, string>>((result, item) => {
-          result[item.name] = item.value;
-          return result;
-        }, {}),
+        env: method.env && Object.fromEntries(method.env.map(({ name, value }) => [name, value])),
       };
     }
-    if (method.type === 'agent') {
+    if (acp.AuthMethod.isAgent(method)) {
       return { type: 'agent' as const, ...common };
     }
     return { ...method, ...common, type: method.type } as AuthMethodExtension;
@@ -185,14 +191,11 @@ export function toLegacyConfigOptions(value: unknown): unknown {
 function normalizeSessionResponse(value: unknown): unknown {
   if (!value || typeof value !== 'object') return value;
   const response = value as Record<string, unknown>;
-  return 'configOptions' in response
-    ? { ...response, configOptions: toLegacyConfigOptions(response.configOptions) }
-    : response;
-}
-
-function isIdleStateUpdate(update: acp.SessionUpdate): boolean {
-  const value = update as unknown as { sessionUpdate?: string; state?: string };
-  return value.sessionUpdate === 'state_update' && value.state === 'idle';
+  return {
+    ...response,
+    configOptions: toLegacyConfigOptions(response.configOptions ?? []),
+    availableCommands: response.availableCommands ?? [],
+  };
 }
 
 function asExtensionMethod(method: string): `_${string}` {
@@ -206,14 +209,11 @@ export class V2Adapter implements ProtocolAdapter {
   readonly version = 2 as const;
   private readonly connection: V2Connection;
   private readonly context: V2Context;
-  private readonly pendingPrompts = new Map<string, {
-    resolve: (response: unknown) => void;
-    reject: (error: unknown) => void;
-    complete: Promise<void>;
-    completeResolve: () => void;
-    accepted: boolean;
-    earlyIdleStopReason?: string;
-  }>();
+  private readonly clientOptions?: V2ClientOptions;
+  private readonly sessionStates = new Map<string, string>();
+  private initializeResponse: acp.InitializeResponse | null = null;
+  private readonly pendingPrompts = new Map<string, number>();
+  private readonly idleWaiters = new Map<string, Set<{ resolve: () => void; reject: (error: Error) => void }>>();
   private terminalAuthMethodIds = new Set<string>();
   private agentAuthMethodIds = new Set<string>();
   private hasAuthMethods = false;
@@ -223,31 +223,33 @@ export class V2Adapter implements ProtocolAdapter {
       .client({ name: 'acp-components-client' })
       .onNotification(acp.methods.client.session.update, (ctx) => {
         const notification = ctx.params;
+        if (acp.SessionUpdate.isStateUpdate(notification.update)) {
+          this.sessionStates.set(notification.sessionId, notification.update.state);
+          if (acp.StateUpdate.isIdle(notification.update)) {
+            const waiters = this.idleWaiters.get(notification.sessionId);
+            this.idleWaiters.delete(notification.sessionId);
+            for (const waiter of waiters ?? []) waiter.resolve();
+          }
+        }
         options.onSessionUpdate({
           sessionId: notification.sessionId,
           update: notification.update,
           protocolVersion: 2,
           _meta: notification._meta,
         });
-        if (isIdleStateUpdate(notification.update)) {
-          const pending = this.pendingPrompts.get(notification.sessionId);
-          if (pending?.accepted) {
-            this.pendingPrompts.delete(notification.sessionId);
-            const stopReason = (notification.update as unknown as { stopReason?: string | null }).stopReason;
-            pending.resolve({ stopReason: stopReason ?? 'end_turn' });
-            pending.completeResolve();
-          } else if (pending) {
-            pending.earlyIdleStopReason = (notification.update as unknown as { stopReason?: string | null }).stopReason ?? 'end_turn';
-          }
-        }
       })
       .onRequest(acp.methods.client.session.requestPermission, (ctx) => {
         const request = ctx.params;
         const subject = request.subject ?? undefined;
-        const subjectRecord = subject as Record<string, unknown> | undefined;
-        const subjectToolCall = subject?.type === 'tool_call' && subjectRecord?.toolCall
-          ? subjectRecord.toolCall as acp.ToolCallUpdate
-          : undefined;
+        const subjectToolCall = subject && acp.RequestPermissionSubject.isToolCall(subject) ? subject.toolCall : undefined;
+        const command = subject && acp.RequestPermissionSubject.isCommand(subject) ? subject : undefined;
+        if (subjectToolCall) {
+          options.onSessionUpdate({
+            sessionId: request.sessionId,
+            protocolVersion: 2,
+            update: { ...subjectToolCall, sessionUpdate: 'tool_call_update' },
+          });
+        }
         const toolCall = subjectToolCall
           ? {
             ...subjectToolCall,
@@ -258,11 +260,10 @@ export class V2Adapter implements ProtocolAdapter {
             locations: subjectToolCall.locations ?? [],
           }
           : {
-            toolCallId: typeof subjectRecord?.toolCallId === 'string'
-              ? subjectRecord.toolCallId : `permission-${Date.now()}`,
-            title: subject?.type === 'command' && typeof subject.command === 'string' ? subject.command : request.title,
-            kind: subject?.type === 'command' ? 'execute' : 'other',
-            rawInput: subject?.type === 'command' ? { command: subject.command, cwd: subject.cwd } : undefined,
+            toolCallId: command?.toolCallId ?? `permission-${ctx.requestId}`,
+            title: command?.command ?? request.title,
+            kind: command ? 'execute' : 'other',
+            rawInput: command ? { command: command.command, cwd: command.cwd } : undefined,
           };
         const normalized: NormalizedPermissionRequest = {
           sessionId: request.sessionId,
@@ -270,36 +271,51 @@ export class V2Adapter implements ProtocolAdapter {
           description: request.description ?? undefined,
           subject: subject ? {
             type: subject.type,
-            command: subject.type === 'command' && typeof subject.command === 'string' ? subject.command : undefined,
-            cwd: subject.type === 'command' && typeof subject.cwd === 'string' ? subject.cwd : undefined,
-            toolCallId: subject.type === 'command' && typeof (subject as { toolCallId?: unknown }).toolCallId === 'string'
-              ? (subject as { toolCallId: string }).toolCallId : undefined,
-            terminalId: subject.type === 'command' && typeof (subject as { terminalId?: unknown }).terminalId === 'string'
-              ? (subject as { terminalId: string }).terminalId : undefined,
+            command: command?.command,
+            cwd: command?.cwd,
+            toolCallId: command?.toolCallId ?? subjectToolCall?.toolCallId,
+            terminalId: command?.terminalId,
           } : undefined,
           toolCall: toolCall as never,
           options: request.options as never,
           _meta: request._meta,
         };
-        return options.onPermission(normalized);
+        return options.onPermission(normalized, ctx.signal);
       });
+    this.clientOptions = options.clientOptions;
+    this.clientOptions?.configureApp?.(app);
     this.connection = app.connect(options.stream);
     this.context = this.connection.agent;
+    this.signal.addEventListener('abort', () => {
+      this.sessionStates.clear();
+      for (const sessionId of this.idleWaiters.keys()) this.rejectIdleWaiters(sessionId);
+    }, { once: true });
   }
 
   get signal(): AbortSignal {
     return this.connection.signal;
   }
 
+  get v2(): acp.ClientContext {
+    return this.context;
+  }
+
+  get v2Capabilities(): acp.AgentCapabilities | null {
+    return this.initializeResponse?.capabilities ?? null;
+  }
+
   async initialize(clientInfo?: Implementation, clientCapabilities?: V1ClientCapabilities): Promise<NormalizedInitializeResult> {
+    const hostCapabilities = this.clientOptions?.capabilities;
+    const auth = { ...toV2Capabilities(clientCapabilities).auth, ...hostCapabilities?.auth };
     const response = await this.context.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
       info: clientInfo ?? { name: 'acp-components-client', version: '0.1.0' },
-      capabilities: toV2Capabilities(clientCapabilities),
+      capabilities: { ...hostCapabilities, auth },
     });
     if (response.protocolVersion !== acp.PROTOCOL_VERSION || !response.info) {
       throw new Error(`Unsupported ACP protocol version in v2 initialize response: ${String(response.protocolVersion)}`);
     }
+    this.initializeResponse = response;
     const responseForLegacy: InitializeResponse = {
       protocolVersion: response.protocolVersion,
       agentInfo: response.info,
@@ -328,57 +344,46 @@ export class V2Adapter implements ProtocolAdapter {
   }
 
   newSession(cwd: string, mcpServers: unknown[] = []): Promise<unknown> {
-    return this.context.request(acp.methods.agent.session.new, { cwd, mcpServers: toV2McpServers(mcpServers) }).then(normalizeSessionResponse);
+    return this.context.request(acp.methods.agent.session.new, { cwd, mcpServers: this.prepareMcpServers(mcpServers) }).then(normalizeSessionResponse);
   }
 
   forkSession(sessionId: string, cwd: string, mcpServers: unknown[] = []): Promise<unknown> {
-    return this.context.request(acp.methods.agent.session.fork, { sessionId, cwd, mcpServers: toV2McpServers(mcpServers) }).then(normalizeSessionResponse);
+    return this.context.request(acp.methods.agent.session.fork, { sessionId, cwd, mcpServers: this.prepareMcpServers(mcpServers) }).then(normalizeSessionResponse);
   }
 
-  async prompt(sessionId: string, prompt: V1ContentBlock[]): Promise<unknown> {
-    let completeResolve!: () => void;
-    const complete = new Promise<void>((resolve) => {
-      completeResolve = resolve;
+  hasPendingPrompt(sessionId: string): boolean {
+    return this.pendingPrompts.has(sessionId);
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    const state = this.sessionStates.get(sessionId);
+    return state === 'running' || state === 'requires_action';
+  }
+
+  waitUntilIdle(sessionId: string): Promise<void> {
+    if (this.signal.aborted) return Promise.reject(new Error('ACP connection closed before idle was confirmed'));
+    const state = this.sessionStates.get(sessionId);
+    if (state === 'idle' || state === undefined) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const waiters = this.idleWaiters.get(sessionId) ?? new Set();
+      waiters.add({ resolve, reject });
+      this.idleWaiters.set(sessionId, waiters);
     });
-    const completion = new Promise<unknown>((resolve, reject) => {
-      this.pendingPrompts.set(sessionId, {
-        resolve,
-        reject,
-        complete,
-        completeResolve,
-        accepted: false,
-      });
-    });
+  }
+
+  async prompt(sessionId: string, prompt: V1ContentBlock[]): Promise<acp.PromptResponse> {
+    this.pendingPrompts.set(sessionId, (this.pendingPrompts.get(sessionId) ?? 0) + 1);
     try {
-      await this.context.request(acp.methods.agent.session.prompt, {
-        sessionId,
-        prompt: toV2Content(prompt),
-      });
-      const pending = this.pendingPrompts.get(sessionId);
-      if (pending) {
-        pending.accepted = true;
-        if (pending.earlyIdleStopReason !== undefined) {
-          this.pendingPrompts.delete(sessionId);
-          pending.resolve({ stopReason: pending.earlyIdleStopReason });
-          pending.completeResolve();
-        }
-      }
-    } catch (error) {
-      const pending = this.pendingPrompts.get(sessionId);
-      if (pending) {
-        this.pendingPrompts.delete(sessionId);
-        pending.reject(error);
-        pending.completeResolve();
-      }
-      throw error;
+      return await this.context.request(acp.methods.agent.session.prompt, { sessionId, prompt: toV2Content(prompt) });
+    } finally {
+      const count = (this.pendingPrompts.get(sessionId) ?? 1) - 1;
+      if (count) this.pendingPrompts.set(sessionId, count);
+      else this.pendingPrompts.delete(sessionId);
     }
-    return completion;
   }
 
   async cancel(sessionId: string): Promise<void> {
     await this.context.notify(acp.methods.agent.session.cancel, { sessionId });
-    const pending = this.pendingPrompts.get(sessionId);
-    if (pending) await pending.complete;
   }
 
   listSessions(cursor?: string, cwd?: string): Promise<unknown> {
@@ -386,10 +391,11 @@ export class V2Adapter implements ProtocolAdapter {
   }
 
   resumeSession(sessionId: string, cwd: string, mcpServers: unknown[] = [], replayFromStart = false): Promise<unknown> {
+    this.sessionStates.set(sessionId, 'unconfirmed');
     return this.context.request(acp.methods.agent.session.resume, {
       sessionId,
       cwd,
-      mcpServers: toV2McpServers(mcpServers),
+      mcpServers: this.prepareMcpServers(mcpServers),
       ...(replayFromStart ? { replayFrom: { type: 'start' } } : {}),
     }).then(normalizeSessionResponse);
   }
@@ -405,12 +411,18 @@ export class V2Adapter implements ProtocolAdapter {
     }).then(normalizeSessionResponse);
   }
 
-  closeSession(sessionId: string): Promise<unknown> {
-    return this.context.request(acp.methods.agent.session.close, { sessionId });
+  async closeSession(sessionId: string): Promise<unknown> {
+    const response = await this.context.request(acp.methods.agent.session.close, { sessionId });
+    this.rejectIdleWaiters(sessionId);
+    this.sessionStates.delete(sessionId);
+    return response;
   }
 
-  deleteSession(sessionId: string): Promise<unknown> {
-    return this.context.request(acp.methods.agent.session.delete, { sessionId });
+  async deleteSession(sessionId: string): Promise<unknown> {
+    const response = await this.context.request(acp.methods.agent.session.delete, { sessionId });
+    this.rejectIdleWaiters(sessionId);
+    this.sessionStates.delete(sessionId);
+    return response;
   }
 
   login(methodId: string): Promise<unknown> {
@@ -440,10 +452,17 @@ export class V2Adapter implements ProtocolAdapter {
 
   close(): void {
     this.connection.close();
-    for (const pending of this.pendingPrompts.values()) {
-      pending.resolve({ stopReason: 'end_turn' });
-      pending.completeResolve();
-    }
-    this.pendingPrompts.clear();
+  }
+
+  private prepareMcpServers(servers: unknown[]): acp.McpServer[] {
+    const normalized = toV2McpServers(servers);
+    acp.assertSupportedMcpServers(normalized, this.v2Capabilities?.session?.mcp);
+    return normalized;
+  }
+
+  private rejectIdleWaiters(sessionId: string): void {
+    const waiters = this.idleWaiters.get(sessionId);
+    this.idleWaiters.delete(sessionId);
+    for (const waiter of waiters ?? []) waiter.reject(new Error('ACP session closed before idle was confirmed'));
   }
 }

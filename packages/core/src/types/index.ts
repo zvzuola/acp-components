@@ -21,19 +21,37 @@ import type {
   SessionConfigSelectGroup,
   ToolCallLocation,
   ToolKind,
-} from '@agentclientprotocol/sdk';
-import type { AuthMethod as SdkAuthMethod } from '@agentclientprotocol/sdk';
-export { RequestError } from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
+import type { AuthMethod as SdkAuthMethod } from '@agentclientprotocol/sdk/unstable';
+export { RequestError } from '@agentclientprotocol/sdk/unstable';
 import type { AcpTransport } from '../transport/types';
-import type { AcpProtocolVersion } from '../protocol/types';
+import type { AcpProtocolVersion, V2ClientOptions } from '../protocol/types';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+export type ForegroundState = 'idle' | 'running' | 'requires_action' | 'unknown' | 'unconfirmed';
+export type PromptReceipt = import('@agentclientprotocol/sdk/experimental/v2/unstable').PromptResponse;
+export type PromptResult = PromptResponse | PromptReceipt;
+export type SubmissionState =
+  | { status: 'pending' }
+  | { status: 'accepted'; receipt: PromptReceipt; echoed: boolean }
+  | { status: 'disconnected'; receipt?: PromptReceipt }
+  | { status: 'completed'; response: PromptResponse }
+  | { status: 'failed'; error: string }
+  | { status: 'cancelled' };
+
+export interface PromptSubmission {
+  id: string;
+  content: ContentBlock[];
+  state: SubmissionState;
+}
 
 export type MessagePart =
   | { type: 'content'; content: ContentBlock[] }
   | { type: 'thought'; thought: ContentBlock[]; expanded?: boolean }
   | { type: 'tool_calls'; toolCalls: ToolCallState[] }
-  | { type: 'plan'; plan: PlanEntry[]; planId?: string };
+  | { type: 'plan'; plan: PlanEntry[]; planId?: string; markdown?: string; path?: string | null }
+  | { type: 'notice'; title: string; description?: string | null };
 
 export interface Message {
   id: string;
@@ -41,6 +59,9 @@ export interface Message {
   parts: MessagePart[];
   timestamp: number;
   stopReason?: StopReason;
+  /** Original agent-owned v2 ID; `id` is namespaced by entity type. */
+  protocolMessageId?: string;
+  _meta?: Record<string, unknown> | null;
 }
 
 /**
@@ -91,6 +112,7 @@ export interface AgentConfig {
   transport: TransportConfig;
   clientInfo?: Implementation;
   clientCapabilities?: ClientCapabilities;
+  v2?: V2ClientOptions;
 }
 
 export interface AgentConnection {
