@@ -47,6 +47,7 @@ const builtinAgents: AgentConfig[] = isLocalDev
   ? [{
       id: 'local-agent',
       name: 'Local Agent',
+      protocol: 'v1',
       transport: { type: 'websocket', url: LOCAL_AGENT_URL },
     }]
   : [];

@@ -107,6 +107,7 @@ function App() {
             {
               id: 'main',
               name: 'Main Agent',
+              protocol: 'v1',
               transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
             },
           ]}
@@ -134,11 +135,13 @@ Connect to multiple agents in different modes simultaneously:
     {
       id: 'craft',
       name: 'Craft Agent',
+      protocol: 'v1',
       transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
     },
     {
       id: 'ask',
       name: 'Ask Agent',
+      protocol: 'v1',
       transport: { type: 'stdio', command: 'opencode', args: ['acp', '--mode', 'ask'] },
     },
   ]}
@@ -160,6 +163,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'desktop-agent',
   name: 'Desktop',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'opencode', args: ['acp'] },
 }
 
@@ -167,6 +171,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'http-agent',
   name: 'HTTP',
+  protocol: 'v1',
   transport: { type: 'http', url: 'http://localhost:8080/acp', headers: { 'Authorization': 'Bearer token' } },
 }
 
@@ -174,6 +179,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'ws-agent',
   name: 'WebSocket',
+  protocol: 'v1',
   transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
 }
 
@@ -181,6 +187,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'custom-agent',
   name: 'Custom',
+  protocol: 'v1',
   transport: { type: 'custom', transport: myCustomTransport },
 }
 ```
@@ -344,7 +351,7 @@ import { acpStore, sessionStore, fileTreeStore, fileViewerStore, skillStore, cre
 const provider = createAcpProvider(
   {
     agents: [
-      { id: 'main', name: 'Main', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
+      { id: 'main', name: 'Main', protocol: 'v1', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
     ],
   },
   stdioFactory,
@@ -369,7 +376,7 @@ const client = provider.getClient('main');
 await sendPrompt(client!, sessionId, blocks);
 
 // 5. Add/remove agents dynamically
-await provider.addAgent({ id: 'analyze', name: 'Analyze', transport: { type: 'websocket', url: 'ws://...' } });
+await provider.addAgent({ id: 'analyze', name: 'Analyze', protocol: 'v1', transport: { type: 'websocket', url: 'ws://...' } });
 await provider.removeAgent('analyze');
 
 // 6. Teardown
@@ -466,6 +473,7 @@ class MyCustomTransport implements AcpTransport {
 <AcpProvider agents={[{
   id: 'custom',
   name: 'Custom Agent',
+  protocol: 'v1',
   transport: { type: 'custom', transport: new MyCustomTransport() },
 }]}>
 ```
@@ -487,6 +495,7 @@ const { addAgent, removeAgent } = useAcpContext();
 await addAgent({
   id: 'new-agent',
   name: 'New Agent',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'my-agent', args: ['acp'] },
 });
 

@@ -5,6 +5,8 @@ import type { ClientCapabilities, ContentBlock, Implementation, InitializeResult
   ToolCallUpdate, WithMetadata } from '../types';
 
 export type AcpProtocolVersion = 1 | 2;
+/** Explicit wire protocol selection; connections never probe or downgrade. */
+export type AcpProtocolPreference = 'v1' | 'v2';
 
 export interface V1ClientOptions {
   capabilities?: V1.ClientCapabilities;

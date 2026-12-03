@@ -15,8 +15,8 @@ import { HttpTransport, WebSocketTransport } from '../transport';
 import type { AcpTransport, StdioTransportOptions } from '../transport';
 import type { ConnectionStatus, TransportConfig, PromptResult } from '../types';
 import type { Skill } from '../store/skillStore';
-import { ProtocolNegotiator } from '../protocol';
-import type { AcpProtocolVersion, NormalizedPermissionRequest, ProtocolSessionNotification } from '../protocol';
+import { ProtocolConnection } from '../protocol';
+import type { AcpProtocolPreference, AcpProtocolVersion, NormalizedPermissionRequest, ProtocolSessionNotification } from '../protocol';
 import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { SessionEventHandler, V1ClientOptions, V2ClientOptions } from '../protocol/types';
 
@@ -145,7 +145,7 @@ function createTransport(
 }
 
 export class AcpClient {
-  private negotiator: ProtocolNegotiator | null = null;
+  private connection: ProtocolConnection | null = null;
   private transport: AcpTransport | null = null;
   private _transportConfig: TransportConfig | null = null;
   private _status: ConnectionStatus = 'disconnected';
@@ -157,6 +157,7 @@ export class AcpClient {
   private _clientCapabilities: ClientCapabilities | undefined = undefined;
   private v2Options?: V2ClientOptions;
   private v1Options?: V1ClientOptions;
+  private protocolPreference: AcpProtocolPreference = 'v1';
 
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
   private sessionEventHandlers = new Set<SessionEventHandler>();
@@ -209,28 +210,28 @@ export class AcpClient {
   }
 
   get protocolVersion(): AcpProtocolVersion | null {
-    return this.negotiator?.version ?? null;
+    return this.connection?.version ?? null;
   }
 
   get signal(): AbortSignal | undefined {
-    return this.negotiator?.signal;
+    return this.connection?.signal;
   }
 
   /** Native draft-v2 API, including typed requests for optional capabilities. */
   get v2(): V2.ClientContext | null {
-    return this._status === 'connected' ? this.negotiator?.current.v2 ?? null : null;
+    return this._status === 'connected' ? this.connection?.current.v2 ?? null : null;
   }
 
   get v2Capabilities(): V2.AgentCapabilities | null {
-    return this._status === 'connected' ? this.negotiator?.current.v2Capabilities ?? null : null;
+    return this._status === 'connected' ? this.connection?.current.v2Capabilities ?? null : null;
   }
 
   hasPendingPrompt(sessionId: string): boolean {
-    return this.negotiator?.current.hasPendingPrompt?.(sessionId) ?? false;
+    return this.connection?.current.hasPendingPrompt?.(sessionId) ?? false;
   }
 
   isSessionRunning(sessionId: string): boolean {
-    return this.negotiator?.current.isSessionRunning?.(sessionId) ?? false;
+    return this.connection?.current.isSessionRunning?.(sessionId) ?? false;
   }
 
   private setStatus(status: ConnectionStatus): void {
@@ -270,16 +271,18 @@ export class AcpClient {
     this.permissionHandler = handler;
   }
 
-  async connect(config: TransportConfig, v2?: V2ClientOptions, v1?: V1ClientOptions): Promise<void> {
+  async connect(config: TransportConfig, protocol: AcpProtocolPreference, v2?: V2ClientOptions, v1?: V1ClientOptions): Promise<void> {
+    if (protocol !== 'v1' && protocol !== 'v2') throw new TypeError('Agent protocol must be explicitly set to v1 or v2');
     if (this._status === 'connecting') {
       return;
     }
-    if (this.transport || this.negotiator) {
+    if (this.transport || this.connection) {
       this.disconnect();
     }
     this._transportConfig = config;
     this.v2Options = v2;
     this.v1Options = v1;
+    this.protocolPreference = protocol;
     this.closeNotified = false;
     this.setStatus('connecting');
     this._agentInfo = null;
@@ -289,8 +292,7 @@ export class AcpClient {
     this.authMethods = [];
 
     const openTransport = async (): Promise<import('../protocol').AcpWireStream> => {
-      // Protocol fallback is a new connection. This matters for stdio hosts:
-      // an exited/initialized child cannot be reused for the second handshake.
+      // Each connection owns a fresh transport and host process, when used.
       const previous = this.transport;
       this.transport = null;
       previous?.disconnect();
@@ -304,7 +306,7 @@ export class AcpClient {
       return next.connect();
     };
 
-    this.negotiator = new ProtocolNegotiator({
+    this.connection = new ProtocolConnection({
       createStream: openTransport,
       onSessionUpdate: (notification) => {
         for (const h of this.sessionUpdateHandlers) h(notification);
@@ -316,15 +318,16 @@ export class AcpClient {
       onClose: () => this.notifyClosed(),
       v2,
       v1,
+      protocol,
     });
     try {
-      await this.negotiator.connect();
+      await this.connection.connect();
     } catch (err) {
-      this.negotiator?.close();
+      this.connection?.close();
       this.transport?.disconnect();
       this.setStatus('error');
       this.transport = null;
-      this.negotiator = null;
+      this.connection = null;
       throw err;
     }
   }
@@ -343,7 +346,7 @@ export class AcpClient {
   }
 
   async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<InitializeResult> {
-    if (!this.negotiator) throw new Error('Not connected');
+    if (!this.connection) throw new Error('Not connected');
 
     this._clientInfo = clientInfo;
     const effectiveClientCapabilities = this.terminalAuthFactory && this._transportConfig?.type === 'stdio'
@@ -354,7 +357,7 @@ export class AcpClient {
       : clientCapabilities;
     this._clientCapabilities = effectiveClientCapabilities;
 
-    const res = await this.negotiator.initialize(clientInfo, effectiveClientCapabilities);
+    const res = await this.connection.initialize(clientInfo, effectiveClientCapabilities);
     this._initialization = res;
     this._agentInfo = res.agentInfo ?? null;
     this._capabilities = res.capabilities ?? null;
@@ -456,7 +459,7 @@ export class AcpClient {
    *   sending.
    */
   async listSkills(cwds?: string[]): Promise<Skill[]> {
-    if (!this.negotiator) throw new Error('Not connected');
+    if (!this.connection) throw new Error('Not connected');
     const params: Record<string, unknown> = {};
     if (cwds && cwds.length > 0) params.cwds = cwds;
     const res = await this.extMethod('_acp/skills/list', params);
@@ -472,17 +475,17 @@ export class AcpClient {
   }
 
   disconnect(): void {
-    const negotiator = this.negotiator;
-    negotiator?.close();
+    const connection = this.connection;
+    connection?.close();
     this.transport?.disconnect();
     this.transport = null;
-    this.negotiator = null;
-    if (!negotiator) this.notifyClosed();
+    this.connection = null;
+    if (!connection) this.notifyClosed();
   }
 
   private requireAdapter() {
-    if (!this.negotiator) throw new Error('Not connected');
-    return this.negotiator.current;
+    if (!this.connection) throw new Error('Not connected');
+    return this.connection.current;
   }
 
   async reconnectWithEnv(additionalEnv: Record<string, string>): Promise<InitializeResult> {
@@ -498,7 +501,7 @@ export class AcpClient {
     }
     this._transportConfig = config;
 
-    await this.connect(config, this.v2Options, this.v1Options);
+    await this.connect(config, this.protocolPreference, this.v2Options, this.v1Options);
     return this.initialize(this._clientInfo, this._clientCapabilities);
   }
 }

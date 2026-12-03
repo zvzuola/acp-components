@@ -210,6 +210,7 @@
   'agentsView.name': '名称',
   'agentsView.namePlaceholder': '智能体名称',
   'agentsView.transport': '传输方式',
+  'agentsView.protocol': 'ACP 版本',
   'agentsView.transportUrl': '地址',
   'agentsView.transportUrlPlaceholder': 'ws://127.0.0.1:3100',
   'agentsView.transportCommand': '命令',

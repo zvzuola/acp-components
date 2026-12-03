@@ -4,7 +4,7 @@ import type { ContentBlock, SessionId, SessionInfo, StopReason, ToolCall, ToolCa
 export type * from './domain';
 export { RequestError } from '@agentclientprotocol/sdk/unstable';
 import type { AcpTransport } from '../transport/types';
-import type { AcpProtocolVersion, V1ClientOptions, V2ClientOptions } from '../protocol/types';
+import type { AcpProtocolPreference, AcpProtocolVersion, V1ClientOptions, V2ClientOptions } from '../protocol/types';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -67,6 +67,7 @@ export interface Session extends SessionInfo {
 export interface AcpClientConfig {
   transport: TransportConfig;
   clientInfo?: Implementation;
+  protocol: AcpProtocolPreference;
 }
 
 export type TransportConfig =
@@ -91,6 +92,8 @@ export interface AgentConfig {
   id: string;
   name: string;
   transport: TransportConfig;
+  /** Wire protocol used for this agent. No automatic fallback. */
+  protocol: AcpProtocolPreference;
   clientInfo?: Implementation;
   clientCapabilities?: ClientCapabilities;
   v1?: V1ClientOptions;

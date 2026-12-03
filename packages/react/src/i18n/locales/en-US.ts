@@ -209,6 +209,7 @@ export const enUS = {
   'agentsView.name': 'Name',
   'agentsView.namePlaceholder': 'Agent name',
   'agentsView.transport': 'Transport',
+  'agentsView.protocol': 'ACP version',
   'agentsView.transportUrl': 'URL',
   'agentsView.transportUrlPlaceholder': 'ws://127.0.0.1:3100',
   'agentsView.transportCommand': 'Command',

@@ -187,7 +187,7 @@ function resetStores(): void {
 /** Build a provider with one agent and flush microtasks/timers until ready. */
 async function makeProvider(): Promise<{ provider: ReturnType<typeof createAcpProvider>; client: CapturedClient }> {
   const provider = createAcpProvider({
-    agents: [{ id: 'a1', name: 'A1', transport: { type: 'http', url: 'http://x' } }],
+    agents: [{ id: 'a1', name: 'A1', protocol: 'v1', transport: { type: 'http', url: 'http://x' } }],
   });
   // Let Promise.allSettled + connectAgent + initialize resolve.
   await vi.runAllTimersAsync();
@@ -310,6 +310,13 @@ describe('ACP v2 session updates', () => {
 });
 
 describe('createAcpProvider — wiring', () => {
+  it('passes the explicit protocol preference into the client connection', async () => {
+    const provider = createAcpProvider({ agents: [{ id: 'v2', name: 'V2', protocol: 'v2',
+      transport: { type: 'http', url: 'http://x' } }] });
+    await vi.runAllTimersAsync();
+    expect(captured[0].connect).toHaveBeenCalledWith({ type: 'http', url: 'http://x' }, 'v2', undefined, undefined);
+    provider.destroy();
+  });
   it('registers the agent in the store and flips ready after init', async () => {
     const { provider } = await makeProvider();
     expect(acpStore.getState().agents.has('a1')).toBe(true);
@@ -327,7 +334,7 @@ describe('createAcpProvider — wiring', () => {
   it('subscribe fires when ready flips', async () => {
     const fn = vi.fn();
     const provider = createAcpProvider({
-      agents: [{ id: 'a1', name: 'A1', transport: { type: 'http', url: 'http://x' } }],
+      agents: [{ id: 'a1', name: 'A1', protocol: 'v1', transport: { type: 'http', url: 'http://x' } }],
     });
     const unsub = provider.subscribe(fn);
     await vi.runAllTimersAsync();
@@ -657,8 +664,8 @@ describe('createAcpProvider — removeAgent cleans up skillStore', () => {
   it('leaves other agents’ skill catalogs intact', async () => {
     const provider = createAcpProvider({
       agents: [
-        { id: 'a1', name: 'A1', transport: { type: 'http', url: 'http://x' } },
-        { id: 'a2', name: 'A2', transport: { type: 'http', url: 'http://y' } },
+        { id: 'a1', name: 'A1', protocol: 'v1', transport: { type: 'http', url: 'http://x' } },
+        { id: 'a2', name: 'A2', protocol: 'v1', transport: { type: 'http', url: 'http://y' } },
       ],
     });
     await vi.runAllTimersAsync();

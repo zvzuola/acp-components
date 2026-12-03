@@ -423,7 +423,7 @@ export function createAcpProvider(
     });
 
     // Connect and initialize
-    await client.connect(config.transport, config.v2, config.v1);
+    await client.connect(config.transport, config.protocol, config.v2, config.v1);
     const initRes = await client.initialize(config.clientInfo, config.clientCapabilities);
 
     acpStore.getState().updateAgent(config.id, {

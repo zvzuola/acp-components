@@ -1,7 +1,19 @@
 # ACP SDK compatibility
 
-Core and the demo pin `@agentclientprotocol/sdk` to 2.12.0. Core negotiates ACP
-v2 first and opens a fresh connection for ACP v1 when the peer requires it.
+Core and the demo pin `@agentclientprotocol/sdk` to 2.12.0. Every `AgentConfig`
+must explicitly set `protocol: 'v1'` or `protocol: 'v2'`. `ProtocolConnection`
+creates exactly that adapter. There is no probing, `auto` mode, retry with a
+different adapter, or implicit downgrade. A mismatched agent returns its
+initialization error so the host can correct the configuration. Reconnection
+preserves the selected version.
+
+For direct clients the required second argument selects the protocol:
+`client.connect(transport, 'v2', v2Options, v1Options)`.
+The Add Agent form offers an ACP version selector and persists that selection.
+Older cached agents without this field are migrated once to explicit `v1`
+configurations; entries with invalid versions are not restored. Host-supplied
+configurations without a version are rejected instead of being guessed.
+
 SDK 2.12.0 includes ACP v1.35 and the ACP v2 beta.4 schema. The v2 wire protocol
 is still experimental. Core uses the unstable entrypoint for each version to
 retain features such as session forking and setup-time configuration options.

@@ -79,6 +79,7 @@ function App() {
       agents={[{
         id: 'default',
         name: 'OpenCode',
+        protocol: 'v1',
         transport: {
           type: 'stdio',
           command: 'npx',

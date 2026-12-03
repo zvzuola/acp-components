@@ -131,6 +131,7 @@ export type { SettingsContextValue } from './context/SettingsContext';
 
 // Re-export types from core for convenience
 export type {
+  AcpProtocolPreference,
   Session,
   Message,
   ToolCallState,

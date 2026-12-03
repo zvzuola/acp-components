@@ -109,6 +109,7 @@ function App() {
             {
               id: 'main',
               name: '主 Agent',
+              protocol: 'v1',
               transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
             },
           ]}
@@ -136,11 +137,13 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
     {
       id: 'craft',
       name: 'Craft Agent',
+      protocol: 'v1',
       transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
     },
     {
       id: 'ask',
       name: 'Ask Agent',
+      protocol: 'v1',
       transport: { type: 'stdio', command: 'opencode', args: ['acp', '--mode', 'ask'] },
     },
   ]}
@@ -162,6 +165,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'desktop-agent',
   name: '桌面 Agent',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'opencode', args: ['acp'] },
 }
 
@@ -169,6 +173,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'http-agent',
   name: 'HTTP Agent',
+  protocol: 'v1',
   transport: { type: 'http', url: 'http://localhost:8080/acp', headers: { 'Authorization': 'Bearer token' } },
 }
 
@@ -176,6 +181,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'ws-agent',
   name: 'WebSocket Agent',
+  protocol: 'v1',
   transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
 }
 
@@ -183,6 +189,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'custom-agent',
   name: '自定义 Agent',
+  protocol: 'v1',
   transport: { type: 'custom', transport: myCustomTransport },
 }
 ```
@@ -346,7 +353,7 @@ import { acpStore, sessionStore, fileTreeStore, fileViewerStore, skillStore, cre
 const provider = createAcpProvider(
   {
     agents: [
-      { id: 'main', name: '主 Agent', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
+      { id: 'main', name: '主 Agent', protocol: 'v1', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
     ],
   },
   stdioFactory,
@@ -371,7 +378,7 @@ const client = provider.getClient('main');
 await sendPrompt(client!, sessionId, blocks);
 
 // 5. 动态添加/移除 Agent
-await provider.addAgent({ id: 'analyze', name: '分析 Agent', transport: { type: 'websocket', url: 'ws://...' } });
+await provider.addAgent({ id: 'analyze', name: '分析 Agent', protocol: 'v1', transport: { type: 'websocket', url: 'ws://...' } });
 await provider.removeAgent('analyze');
 
 // 6. 销毁
@@ -468,6 +475,7 @@ class MyCustomTransport implements AcpTransport {
 <AcpProvider agents={[{
   id: 'custom',
   name: '自定义 Agent',
+  protocol: 'v1',
   transport: { type: 'custom', transport: new MyCustomTransport() },
 }]}>
 ```
@@ -489,6 +497,7 @@ const { addAgent, removeAgent } = useAcpContext();
 await addAgent({
   id: 'new-agent',
   name: '新 Agent',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'my-agent', args: ['acp'] },
 });
 

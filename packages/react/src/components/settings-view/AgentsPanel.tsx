@@ -1,6 +1,6 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { DeleteOutlined, PlusOutlined, RobotOutlined } from '@ant-design/icons';
-import type { AgentConfig, AgentConnection, TransportConfig } from '@acp-components/core';
+import type { AcpProtocolPreference, AgentConfig, AgentConnection, TransportConfig } from '@acp-components/core';
 import { useI18n } from '../../i18n';
 import { usePlatform } from '../../context/PlatformContext';
 import { useAcpContext } from '../../context/AcpContext';
@@ -42,6 +42,11 @@ const ALL_TRANSPORT_OPTIONS: SelectOption[] = [
   { value: 'websocket', label: 'WebSocket' },
   { value: 'http', label: 'HTTP' },
   { value: 'stdio', label: 'Stdio' },
+];
+
+const PROTOCOL_OPTIONS: SelectOption[] = [
+  { value: 'v1', label: 'ACP v1' },
+  { value: 'v2', label: 'ACP v2' },
 ];
 
 /**
@@ -95,6 +100,7 @@ export function AgentsPanel() {
   // Add-form state
   const [name, setName] = useState('');
   const [transportType, setTransportType] = useState<AddableTransportType>('websocket');
+  const [protocol, setProtocol] = useState<AcpProtocolPreference>('v1');
   const [url, setUrl] = useState('');
   const [command, setCommand] = useState('');
   const [args, setArgs] = useState('');
@@ -110,6 +116,7 @@ export function AgentsPanel() {
     setUrl('');
     setCommand('');
     setArgs('');
+    setProtocol('v1');
     setError(null);
   }, []);
 
@@ -125,7 +132,7 @@ export function AgentsPanel() {
       const transport: TransportConfig = isUrlTransport
         ? { type: transportType, url: url.trim() }
         : { type: 'stdio', command: command.trim(), args: args.trim() ? args.trim().split(/\s+/) : undefined };
-      const config: AgentConfig = { id, name: name.trim(), transport };
+      const config: AgentConfig = { id, name: name.trim(), protocol, transport };
       await addAgent(config);
       resetForm();
     } catch (err) {
@@ -134,7 +141,7 @@ export function AgentsPanel() {
     } finally {
       setAdding(false);
     }
-  }, [canAdd, name, agents, isUrlTransport, transportType, url, command, args, addAgent, resetForm, t]);
+  }, [canAdd, name, agents, protocol, isUrlTransport, transportType, url, command, args, addAgent, resetForm, t]);
 
   const handleRemove = useCallback((agentId: string) => {
     void removeAgent(agentId);
@@ -193,6 +200,17 @@ export function AgentsPanel() {
 
       {/* Add form */}
       <div className={styles.acpSettingsViewAddForm}>
+        <div className={styles.acpSettingsViewAddRow}>
+          <label className={styles.acpSettingsViewField}>
+            <span className={styles.acpSettingsViewFieldLabel}>{t('agentsView.protocol')}</span>
+            <Select
+              aria-label={t('agentsView.protocol')}
+              value={protocol}
+              onChange={(value) => { if (value === 'v1' || value === 'v2') setProtocol(value); }}
+              options={PROTOCOL_OPTIONS}
+            />
+          </label>
+        </div>
         <div className={styles.acpSettingsViewAddRow}>
           <label className={styles.acpSettingsViewField}>
             <span className={styles.acpSettingsViewFieldLabel}>{t('agentsView.name')}</span>

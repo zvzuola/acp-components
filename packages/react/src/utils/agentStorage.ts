@@ -8,7 +8,7 @@ import type { AgentConfig, PlatformStorage } from '@acp-components/core';
  * cache never crashes the app — a fresh start is always preferable.
  *
  * What is persisted: the user-managed `AgentConfig` set — `id`, `name`,
- * `transport`, plus optional `clientInfo` / `clientCapabilities`. On launch
+ * `transport`, `protocol`, plus optional `clientInfo` / `clientCapabilities`. On launch
  * `AcpProvider` replays each cached config through `provider.addAgent()` so
  * the agent reconnects; the live `AgentConnection` (status, advertised info,
  * capabilities) is re-derived from the fresh connection, never stored.
@@ -55,9 +55,19 @@ export async function loadAgents(storage: PlatformStorage): Promise<AgentConfig[
         typeof entry.name === 'string' &&
         entry.transport &&
         typeof entry.transport === 'object' &&
-        typeof entry.transport.type === 'string'
+        typeof entry.transport.type === 'string' &&
+        (entry.protocol === undefined || entry.protocol === 'v1' || entry.protocol === 'v2')
       ) {
-        configs.push(entry as AgentConfig);
+        // Legacy caches predate explicit protocol selection. Migrate once,
+        // without probing an agent or retrying another wire protocol.
+        configs.push({ ...entry, protocol: entry.protocol ?? 'v1' } as AgentConfig);
+      }
+    }
+    if (parsed.some((entry) => entry && typeof entry === 'object' && entry.protocol === undefined)) {
+      try {
+        await storage.setItem(STORAGE_KEY, JSON.stringify(configs));
+      } catch (error) {
+        console.warn('[agents] Could not persist protocol migration:', error);
       }
     }
     return configs;

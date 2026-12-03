@@ -92,6 +92,7 @@ interface AgentConfig {
   transport: TransportConfig;     // 独立的传输配置
   clientInfo?: Implementation;    // 客户端信息
   clientCapabilities?: ClientCapabilities; // 客户端能力声明
+  protocol: 'v1' | 'v2'; // 显式指定协议版本，不探测、不自动回退
 }
 ```
 
