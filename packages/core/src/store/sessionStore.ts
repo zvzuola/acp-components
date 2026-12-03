@@ -1,13 +1,19 @@
 import { createStore } from 'zustand/vanilla';
 import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, QueuedMessage, ForegroundState, PromptSubmission, SubmissionState } from '../types';
-import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, ToolCallContent } from '@agentclientprotocol/sdk';
+import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, ToolCallContent,
+  ForegroundActivity, Subagent, SessionEvent } from '../types';
 import { generateId } from '../utils/id';
+import { mergeMetadata } from '../protocol/metadata';
 
 export interface SessionData {
   messages: Message[];
   isStreaming: boolean;
   foregroundState: ForegroundState;
   foregroundError: string | null;
+  foreground: ForegroundActivity;
+  subagents: Map<string, Subagent>;
+  /** Last native event for every informational/unknown update kind. */
+  protocolUpdates: Map<string, SessionEvent>;
   submissions: Map<string, PromptSubmission>;
   pendingToolCalls: Map<string, ToolCallState>;
   pendingPermissions: PermissionRequest[];
@@ -34,6 +40,9 @@ export interface SessionStoreState {
   replaceThought: (sessionId: SessionId, messageId: string, content: ContentBlock[] | null | undefined) => void;
   setIsStreaming: (sessionId: SessionId, v: boolean) => void;
   setForegroundState: (sessionId: SessionId, state: ForegroundState, error?: string | null) => void;
+  setForegroundActivity: (sessionId: SessionId, activity: ForegroundActivity) => void;
+  updateSubagent: (sessionId: SessionId, subagent: Subagent) => void;
+  retainProtocolUpdate: (sessionId: SessionId, event: SessionEvent) => void;
   addSubmission: (sessionId: SessionId, submission: PromptSubmission) => void;
   settleSubmission: (sessionId: SessionId, id: string, state: SubmissionState) => void;
   observeSubmissionEcho: (sessionId: SessionId, messageId: string) => void;
@@ -75,6 +84,9 @@ function createSessionData(): SessionData {
     isStreaming: false,
     foregroundState: 'idle',
     foregroundError: null,
+    foreground: { state: 'idle' },
+    subagents: new Map(),
+    protocolUpdates: new Map(),
     submissions: new Map(),
     pendingToolCalls: new Map(),
     pendingPermissions: [],
@@ -377,10 +389,52 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       if (!data) return s;
       const next = new Map(s.sessions);
       next.set(sessionId, {
-        ...data, foregroundState: state,
+        ...data, foregroundState: state, foreground: { ...data.foreground, state },
         isStreaming: state === 'running' || state === 'requires_action',
         foregroundError: error !== undefined ? error : state === 'running' ? null : data.foregroundError,
       });
+      return { sessions: next };
+    }),
+
+  setForegroundActivity: (sessionId, activity) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const state = activity.state;
+      const error = activity.stopReason === 'error' ? activity.error?.message ?? 'Agent work failed' : undefined;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data,
+        foreground: { ...activity, _meta: mergeMetadata(data.foreground._meta, activity._meta) },
+        foregroundState: state === 'idle' || state === 'running' || state === 'requires_action' ? state : 'unknown',
+        isStreaming: state === 'running' || state === 'requires_action',
+        foregroundError: data.foreground.state === 'idle' && state === 'idle' ? data.foregroundError
+          : error ?? (state === 'running' ? null : data.foregroundError),
+      });
+      return { sessions: next };
+    }),
+
+  updateSubagent: (sessionId, subagent) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const subagents = new Map(data.subagents);
+      const previous = subagents.get(subagent.sessionId);
+      subagents.set(subagent.sessionId, { ...previous, ...subagent, _meta: mergeMetadata(previous?._meta, subagent._meta) });
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, subagents });
+      return { sessions: next };
+    }),
+
+  retainProtocolUpdate: (sessionId, event) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data || event.update.type !== 'unhandled') return s;
+      const protocolUpdates = new Map(data.protocolUpdates);
+      protocolUpdates.set(event.update.name, event);
+      // Extensions are not a second unbounded event log.
+      if (protocolUpdates.size > 64) protocolUpdates.delete(protocolUpdates.keys().next().value!);
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, protocolUpdates });
       return { sessions: next };
     }),
 
@@ -448,7 +502,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
         }
       }
       const next = new Map(s.sessions);
-      next.set(sessionId, { ...data, submissions, foregroundState: 'unconfirmed', isStreaming: false });
+      next.set(sessionId, { ...data, submissions, foregroundState: 'unconfirmed', foreground: { state: 'unconfirmed' }, isStreaming: false });
       return { sessions: next };
     }),
 

@@ -1,16 +1,15 @@
-import type {
-  AgentCapabilities,
-  AuthMethod,
-  ClientCapabilities,
-  ContentBlock,
-  Implementation,
-  InitializeResponse,
-  SessionNotification,
-} from '@agentclientprotocol/sdk/unstable';
+import type * as V1 from '@agentclientprotocol/sdk/unstable';
 import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import type { PromptResult } from '../types';
+import type { ClientCapabilities, ContentBlock, Implementation, InitializeResult, McpServer, PermissionOption,
+  PermissionResponse, PromptResult, SessionCreated, SessionEvent, SessionPage, SessionSetup,
+  ToolCallUpdate, WithMetadata } from '../types';
 
 export type AcpProtocolVersion = 1 | 2;
+
+export interface V1ClientOptions {
+  capabilities?: V1.ClientCapabilities;
+  configureApp?: (app: V1.ClientApp) => void;
+}
 
 export interface V2ClientOptions {
   /** Advertise only the features the host handles. */
@@ -25,13 +24,7 @@ export interface AcpWireStream {
   readable: ReadableStream<unknown>;
 }
 
-export interface NormalizedInitializeResult {
-  protocolVersion: AcpProtocolVersion;
-  agentInfo: Implementation;
-  capabilities: AgentCapabilities | null;
-  authMethods: AuthMethod[];
-  /** Initialization in the public v1-compatible shape. */
-  response: InitializeResponse;
+export interface NormalizedInitializeResult extends InitializeResult {
   hasSession?: boolean;
 }
 
@@ -39,7 +32,7 @@ export interface NormalizedPermissionRequest {
   sessionId: string;
   title: string;
   description?: string;
-  toolCall: import('@agentclientprotocol/sdk').ToolCallUpdate;
+  toolCall: ToolCallUpdate;
   subject?: {
     type: string;
     command?: string;
@@ -47,13 +40,13 @@ export interface NormalizedPermissionRequest {
     toolCallId?: string | null;
     terminalId?: string | null;
   };
-  options: import('@agentclientprotocol/sdk').PermissionOption[];
+  options: PermissionOption[];
   _meta?: Record<string, unknown> | null;
 }
 
 export type ProtocolSessionNotification = {
   sessionId: string;
-  update: SessionNotification['update'];
+  update: V1.SessionNotification['update'];
   protocolVersion: 1;
   _meta?: Record<string, unknown> | null;
 } | {
@@ -77,16 +70,16 @@ export interface ProtocolAdapter {
     clientCapabilities?: ClientCapabilities,
   ): Promise<NormalizedInitializeResult>;
 
-  newSession(cwd: string, mcpServers?: unknown[]): Promise<unknown>;
-  forkSession(sessionId: string, cwd: string, mcpServers?: unknown[]): Promise<unknown>;
+  newSession(cwd: string, mcpServers?: McpServer[]): Promise<SessionCreated>;
+  forkSession(sessionId: string, cwd: string, mcpServers?: McpServer[]): Promise<SessionCreated>;
   prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResult>;
   cancel(sessionId: string): Promise<void>;
-  listSessions(cursor?: string, cwd?: string): Promise<unknown>;
-  resumeSession(sessionId: string, cwd: string, mcpServers?: unknown[], replayFromStart?: boolean): Promise<unknown>;
-  setSessionConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<unknown>;
-  closeSession(sessionId: string): Promise<unknown>;
-  deleteSession(sessionId: string): Promise<unknown>;
-  login(methodId: string): Promise<unknown>;
+  listSessions(cursor?: string, cwd?: string): Promise<SessionPage>;
+  resumeSession(sessionId: string, cwd: string, mcpServers?: McpServer[], replayFromStart?: boolean): Promise<SessionSetup>;
+  setSessionConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<SessionSetup>;
+  closeSession(sessionId: string): Promise<WithMetadata>;
+  deleteSession(sessionId: string): Promise<WithMetadata>;
+  login(methodId: string): Promise<WithMetadata>;
   logout(): Promise<unknown>;
   extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>>;
   extNotification(method: string, params: Record<string, unknown>): Promise<void>;
@@ -94,8 +87,9 @@ export interface ProtocolAdapter {
 }
 
 export type SessionUpdateHandler = (notification: ProtocolSessionNotification) => void;
+export type SessionEventHandler = (event: SessionEvent) => void;
 
 export type PermissionHandler = (
   request: NormalizedPermissionRequest,
   signal?: AbortSignal,
-) => Promise<import('@agentclientprotocol/sdk').RequestPermissionResponse>;
+) => Promise<PermissionResponse>;

@@ -3,12 +3,7 @@ import type { StdioTransportFactory, TerminalAuthFactory } from './client/AcpCli
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
-import type { ToolCallState } from './types';
-import type { AgentConfig } from './types';
-import type { RequestPermissionResponse, ClientCapabilities, ContentBlock, ToolCallContent } from '@agentclientprotocol/sdk';
-import type { PermissionRequest } from './types';
-import type { ProtocolSessionNotification } from './protocol';
-import { toLegacyConfigOptions } from './protocol/v2/adapter';
+import type { AgentConfig, ContentBlock, PermissionRequest, PermissionResponse, ToolCallState, ToolCallUpdate } from './types';
 import { mergeMetadata } from './protocol/metadata';
 
 function generateMsgId(): string {
@@ -35,18 +30,17 @@ function isTextBlock(block: ContentBlock): block is ContentBlock & { type: 'text
   return block.type === 'text' && !('annotations' in block && block.annotations != null);
 }
 
-function normalizeV2ToolCallPatch(raw: Record<string, unknown>): Record<string, unknown> {
-  const patch: Record<string, unknown> = {};
-  if ('name' in raw) patch.name = raw.name;
-  if ('title' in raw) patch.title = raw.title === null ? '' : raw.title;
-  if ('kind' in raw) patch.kind = raw.kind === null ? 'other' : raw.kind;
-  if ('status' in raw) patch.status = raw.status === null ? 'pending' : raw.status;
-  if ('rawInput' in raw) patch.rawInput = raw.rawInput;
-  if ('rawOutput' in raw) patch.rawOutput = raw.rawOutput;
-  if ('locations' in raw) patch.locations = raw.locations === null ? [] : raw.locations;
-  if ('content' in raw) patch.content = raw.content === null ? [] : raw.content;
-  if ('_meta' in raw) patch._meta = raw._meta;
-  return patch;
+function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
+  const { title, kind, status, content, locations, canCancel, ...rest } = update;
+  return {
+    ...rest,
+    ...(title !== undefined && { title: title ?? '' }),
+    ...(kind !== undefined && { kind: kind ?? 'other' }),
+    ...(status !== undefined && { status: status ?? 'pending' }),
+    ...(content !== undefined && { content: content ?? [] }),
+    ...(locations !== undefined && { locations: locations ?? [] }),
+    ...(canCancel !== undefined && { canCancel: canCancel ?? false }),
+  };
 }
 
 export interface MultiAgentProviderOptions {
@@ -194,266 +188,121 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     if (Object.keys(cache).length === 0) lastMsgIdBySession.delete(sessionId);
   }
 
-  const unsubSession = client.onSessionUpdate((notification) => {
-    const { sessionId, update } = notification;
+  const unsubSession = client.onSessionEvent(({ sessionId, update, raw }) => {
     const store = sessionStore.getState();
-    store.ensureSession(sessionId);
-
-    if ((notification as ProtocolSessionNotification).protocolVersion === 2) {
-      const v2 = notification as Extract<ProtocolSessionNotification, { protocolVersion: 2 }>;
-      const raw = v2.update as unknown as Record<string, unknown>;
-      const entity = typeof raw.sessionUpdate === 'string' ? raw.sessionUpdate.replace(/_chunk$/, '') : '';
-      const messageId = JSON.stringify([entity, raw.messageId]);
-      switch (raw.sessionUpdate) {
-        case 'user_message':
-          flushSessionBatcher(sessionId);
-          store.replaceContent(sessionId, messageId, 'user', 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
-          break;
-        case 'agent_message':
-          flushSessionBatcher(sessionId);
-          store.replaceContent(sessionId, messageId, 'agent', 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
-          break;
-        case 'agent_thought':
-          flushSessionBatcher(sessionId);
-          store.replaceThought(sessionId, messageId, 'content' in raw ? raw.content as ContentBlock[] | null : undefined);
-          break;
-        case 'user_message_chunk':
-        case 'agent_message_chunk':
-        case 'agent_thought_chunk': {
-          flushSessionBatcher(sessionId);
-          const role = raw.sessionUpdate === 'user_message_chunk' ? 'user' : 'agent';
-          const content = raw.content as unknown as ContentBlock;
-          if (raw.sessionUpdate === 'agent_thought_chunk') store.appendThought(sessionId, messageId, 'agent', content);
-          else store.appendContent(sessionId, messageId, role, content);
-          break;
-        }
-        case 'state_update': {
-          const current = sessionStore.getState().sessions.get(sessionId)!;
-          let foregroundError: string | undefined;
-          if ((raw.state === 'running' || raw.state === 'requires_action') && !activeForeground.has(sessionId)) {
-            activeForeground.set(sessionId, current.messages.length);
-          }
-          if (raw.state === 'idle') {
-            const start = activeForeground.get(sessionId);
-            activeForeground.delete(sessionId);
-            if (start !== undefined && typeof raw.stopReason === 'string' && raw.stopReason !== 'end_turn') {
-              const messageId = current.messages.slice(start)
-                .reverse()
-                .find((message) => message.role === 'agent')?.id;
-              if (messageId) store.setStopReason(sessionId, raw.stopReason as never, messageId);
-              if (raw.stopReason === 'error') {
-                const error = raw.error as { message?: unknown } | undefined;
-                foregroundError = typeof error?.message === 'string' ? error.message : 'Agent work failed';
-              }
-            }
-          }
-          store.setForegroundState(sessionId, raw.state === 'idle' || raw.state === 'running' || raw.state === 'requires_action' ? raw.state : 'unknown', foregroundError);
-          break;
-        }
-        case 'tool_call_update': {
-          flushSessionBatcher(sessionId);
-          const toolCallId = String(raw.toolCallId);
-          const updateData = normalizeV2ToolCallPatch(raw);
-          const existing = sessionStore.getState().sessions.get(sessionId)?.pendingToolCalls.get(toolCallId);
-          if ('_meta' in raw) updateData._meta = mergeMetadata(existing?._meta, raw._meta);
-          if (existing) store.updateToolCall(sessionId, toolCallId, updateData as Partial<ToolCallState>);
-          else store.upsertToolCall(sessionId, {
-            toolCallId,
-            title: typeof raw.title === 'string' ? raw.title : 'Tool call',
-            kind: typeof raw.kind === 'string' ? raw.kind as ToolCallState['kind'] : 'other',
-            status: typeof raw.status === 'string' ? raw.status as ToolCallState['status'] : 'pending',
-            content: Array.isArray(raw.content) ? raw.content as unknown as ToolCallContent[] : [],
-            locations: Array.isArray(raw.locations) ? raw.locations as unknown as ToolCallState['locations'] : [],
-            rawInput: raw.rawInput ?? null,
-            rawOutput: raw.rawOutput ?? null,
-            _meta: updateData._meta as ToolCallState['_meta'],
-          });
-          break;
-        }
-        case 'tool_call_content_chunk':
-          flushSessionBatcher(sessionId);
-          if (!sessionStore.getState().sessions.get(sessionId)?.pendingToolCalls.has(String(raw.toolCallId))) {
-            store.upsertToolCall(sessionId, {
-              toolCallId: String(raw.toolCallId),
-              title: 'Tool call',
-              kind: 'other',
-              status: 'in_progress',
-              content: [],
-            });
-          }
-          store.appendToolCallContent(sessionId, String(raw.toolCallId), raw.content as unknown as ToolCallContent);
-          break;
-        case 'plan_update': {
-          const plan = raw.plan as { type: string; planId: string; entries?: import('./types').PlanEntry[]; content?: string; path?: string | null };
-          if (plan?.type === 'items' || plan?.type === 'markdown') {
-            flushSessionBatcher(sessionId);
-            store.upsertPlan(sessionId, plan.planId, plan.entries ?? [], plan.content, plan.path);
-          } else if (plan?.planId) {
-            store.removePlan(sessionId, plan.planId);
-          }
-          break;
-        }
-        case 'plan_removed':
-          store.removePlan(sessionId, String(raw.planId));
-          break;
-        case 'terminal_update': {
-          const terminal = raw as { terminalId: string; command?: string | null; cwd?: string | null; output?: { data?: string; _meta?: Record<string, unknown> | null } | null; exitStatus?: Record<string, unknown> | null; _meta?: Record<string, unknown> | null };
-          store.updateTerminal(sessionId, {
-            terminalId: String(terminal.terminalId),
-            ...(Object.prototype.hasOwnProperty.call(raw, 'command') ? { command: terminal.command } : {}),
-            ...(Object.prototype.hasOwnProperty.call(raw, 'cwd') ? { cwd: terminal.cwd } : {}),
-            ...(Object.prototype.hasOwnProperty.call(raw, 'output') ? { outputBase64: terminal.output?.data ?? null } : {}),
-            ...(Object.prototype.hasOwnProperty.call(raw, 'output') ? { outputMeta: terminal.output?._meta ?? null } : {}),
-            ...(Object.prototype.hasOwnProperty.call(raw, 'exitStatus') ? { exitStatus: terminal.exitStatus ?? null } : {}),
-            ...(Object.prototype.hasOwnProperty.call(raw, '_meta') ? { _meta: mergeMetadata(sessionStore.getState().sessions.get(sessionId)?.terminals.get(terminal.terminalId)?._meta, terminal._meta) } : {}),
-          });
-          break;
-        }
-        case 'terminal_output_chunk': {
-          const terminal = raw as { terminalId: string; data: string };
-          store.appendTerminalOutput(sessionId, String(terminal.terminalId), terminal.data);
-          break;
-        }
-        case 'config_option_update':
-          store.setConfigOptions(sessionId, toLegacyConfigOptions(raw.configOptions ?? []) as import('./types').SessionConfigOption[]);
-          break;
-        case 'available_commands_update':
-          store.setAvailableCommands(sessionId, raw.availableCommands as unknown as import('@agentclientprotocol/sdk').AvailableCommand[]);
-          break;
-        case 'usage_update': {
-          const previous = sessionStore.getState().sessions.get(sessionId)?.usage;
-          store.setUsage(sessionId, {
-            ...raw,
-            cost: 'cost' in raw ? raw.cost : previous?.cost,
-            _meta: mergeMetadata(previous?._meta, raw._meta),
-          } as unknown as import('./types').UsageUpdate);
-          break;
-        }
-        case 'session_info_update': {
-          const patch: Record<string, string | undefined> = {};
-          if ('title' in raw) patch.title = raw.title == null ? undefined : String(raw.title);
-          if ('updatedAt' in raw) patch.updatedAt = raw.updatedAt == null ? undefined : String(raw.updatedAt);
-          acpStore.getState().updateSession(sessionId, patch);
-          break;
-        }
-        case 'notice':
-          store.addMessage(sessionId, {
-            id: generateMsgId(), role: 'agent', timestamp: Date.now(),
-            parts: [{ type: 'notice', title: String(raw.title), description: raw.description as string | null | undefined }],
-          });
-          break;
-      }
-      if (typeof raw.messageId === 'string' && (entity === 'user_message' || entity === 'agent_message' || entity === 'agent_thought')) {
-        const message = sessionStore.getState().sessions.get(sessionId)?.messages.find((entry) => entry.id === messageId);
-        if (message && (message.protocolMessageId === undefined || raw.sessionUpdate === entity && '_meta' in raw)) {
-          store.updateMessage(sessionId, messageId, {
-            protocolMessageId: raw.messageId,
-            ...(raw.sessionUpdate === entity ? { _meta: mergeMetadata(message._meta, raw._meta) } : {}),
-          });
-        }
-        if (entity === 'user_message') store.observeSubmissionEcho(sessionId, raw.messageId);
-      }
+    if (update.type === 'unhandled') {
+      store.ensureSession(sessionId);
+      store.retainProtocolUpdate(sessionId, { sessionId, update, raw });
       return;
     }
-
-    const legacyUpdate = update as import('@agentclientprotocol/sdk/unstable').SessionUpdate;
-    switch (legacyUpdate.sessionUpdate) {
-      case 'agent_message_chunk':
-        // agent 消息打断 user/thought 的连续性
-        clearMsgIdCache(sessionId, 'user', 'thought');
-        if ('content' in legacyUpdate && legacyUpdate.content) {
-          const msgId = resolveMsgId(sessionId, 'agent', (legacyUpdate as { messageId?: string }).messageId);
-          if (isTextBlock(legacyUpdate.content)) {
-            enqueueTextChunk(sessionId, msgId, 'agent', 'content', legacyUpdate.content.text);
-          } else {
-            // Non-text block (e.g. tool_use, tool_result) — flush batched text first
-            flushSessionBatcher(sessionId);
-            store.appendContent(sessionId, msgId, 'agent', legacyUpdate.content);
-          }
-        }
-        break;
-      case 'user_message_chunk':
-        // user 消息打断 agent/thought 的连续性
-        clearMsgIdCache(sessionId, 'agent', 'thought');
-        if ('content' in legacyUpdate && legacyUpdate.content) {
-          const msgId = resolveMsgId(sessionId, 'user', (legacyUpdate as { messageId?: string }).messageId);
-          if (isTextBlock(legacyUpdate.content)) {
-            enqueueTextChunk(sessionId, msgId, 'user', 'content', legacyUpdate.content.text);
+    store.ensureSession(sessionId);
+    const snapshot = sessionStore.getState().sessions.get(sessionId)!;
+    switch (update.type) {
+      case 'message':
+      case 'message_chunk': {
+        const { entity, messageId } = update;
+        const role = entity === 'user' ? 'user' : 'agent';
+        const thought = entity === 'thought';
+        if (update.type === 'message_chunk' && !update.replaceable) {
+          clearMsgIdCache(sessionId, ...['user', 'agent', 'thought'].filter((key) => key !== entity));
+          const id = resolveMsgId(sessionId, entity, messageId);
+          if (isTextBlock(update.content)) {
+            enqueueTextChunk(sessionId, id, role, thought ? 'thought' : 'content', update.content.text);
           } else {
             flushSessionBatcher(sessionId);
-            store.appendContent(sessionId, msgId, 'user', legacyUpdate.content);
+            if (thought) store.appendThought(sessionId, id, role, update.content);
+            else store.appendContent(sessionId, id, role, update.content);
           }
+          break;
         }
-        break;
-      case 'agent_thought_chunk':
-        // thought 消息打断 user/agent 的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent');
-        if ('content' in legacyUpdate && legacyUpdate.content) {
-          const msgId = resolveMsgId(sessionId, 'thought', (legacyUpdate as { messageId?: string }).messageId);
-          if (isTextBlock(legacyUpdate.content)) {
-            enqueueTextChunk(sessionId, msgId, 'agent', 'thought', legacyUpdate.content.text);
-          } else {
-            flushSessionBatcher(sessionId);
-            store.appendThought(sessionId, msgId, 'agent', legacyUpdate.content);
-          }
+        flushSessionBatcher(sessionId);
+        const id = JSON.stringify([entity, messageId]);
+        if (update.type === 'message') {
+          if (thought) store.replaceThought(sessionId, id, update.content);
+          else store.replaceContent(sessionId, id, role, update.content);
+        } else if (thought) store.appendThought(sessionId, id, role, update.content);
+        else store.appendContent(sessionId, id, role, update.content);
+        const previous = snapshot.messages.find((message) => message.id === id);
+        if (!previous || update.type === 'message' && update._meta !== undefined) {
+          store.updateMessage(sessionId, id, {
+            protocolMessageId: messageId,
+            ...(update.type === 'message' && { _meta: mergeMetadata(previous?._meta, update._meta) }),
+          });
         }
-        break;
-      case 'tool_call':
-        // Flush any batched text chunks before processing tool call (ordering)
-        flushSessionBatcher(sessionId);
-        // 打断所有角色的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
-        store.upsertToolCall(sessionId, {
-          toolCallId: legacyUpdate.toolCallId,
-          title: legacyUpdate.title,
-          content: legacyUpdate.content || [],
-          locations: legacyUpdate.locations,
-          status: legacyUpdate.status,
-          kind: legacyUpdate.kind,
-          rawInput: legacyUpdate.rawInput,
-          rawOutput: legacyUpdate.rawOutput,
-        });
-        break;
-      case 'tool_call_update':
-        // Flush any batched text chunks before processing tool call update (ordering)
-        flushSessionBatcher(sessionId);
-        // 打断所有角色的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
-        {
-          const updateData: Record<string, unknown> = {};
-          if (legacyUpdate.content !== undefined) updateData['content'] = legacyUpdate.content;
-          if (legacyUpdate.status !== undefined) updateData['status'] = legacyUpdate.status;
-          if (legacyUpdate.rawOutput !== undefined) updateData['rawOutput'] = legacyUpdate.rawOutput;
-          if (legacyUpdate.title) updateData['title'] = legacyUpdate.title;
-          if (legacyUpdate.locations !== undefined) updateData['locations'] = legacyUpdate.locations;
-          if (legacyUpdate.kind !== undefined) updateData['kind'] = legacyUpdate.kind;
-          if (legacyUpdate.rawInput !== undefined) updateData['rawInput'] = legacyUpdate.rawInput;
-          store.updateToolCall(sessionId, legacyUpdate.toolCallId, updateData as Partial<ToolCallState>);
-        }
-        break;
-      case 'plan':
-        // Flush any batched text chunks before processing plan (ordering)
-        flushSessionBatcher(sessionId);
-        // 打断所有角色的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
-        store.setPlan(sessionId, legacyUpdate.entries);
-        break;
-      case 'session_info_update': {
-        const patch: Record<string, string | undefined> = {};
-        if ('title' in legacyUpdate) patch.title = legacyUpdate.title ?? undefined;
-        if ('updatedAt' in legacyUpdate) patch.updatedAt = legacyUpdate.updatedAt ?? undefined;
-        acpStore.getState().updateSession(sessionId, patch);
+        if (entity === 'user' && messageId !== undefined) store.observeSubmissionEcho(sessionId, messageId);
         break;
       }
-      case 'usage_update':
-        store.setUsage(sessionId, legacyUpdate);
+      case 'foreground': {
+        flushSessionBatcher(sessionId);
+        const { activity } = update;
+        const { state, stopReason } = activity;
+        if ((state === 'running' || state === 'requires_action') && !activeForeground.has(sessionId)) {
+          activeForeground.set(sessionId, sessionStore.getState().sessions.get(sessionId)!.messages.length);
+        }
+        if (state === 'idle') {
+          const start = activeForeground.get(sessionId);
+          activeForeground.delete(sessionId);
+          if (start !== undefined && stopReason && stopReason !== 'end_turn') {
+            const id = sessionStore.getState().sessions.get(sessionId)!.messages.slice(start)
+              .reverse().find((message) => message.role === 'agent')?.id;
+            if (id) store.setStopReason(sessionId, stopReason, id);
+          }
+        }
+        store.setForegroundActivity(sessionId, activity);
         break;
-      case 'config_option_update':
-        store.setConfigOptions(sessionId, legacyUpdate.configOptions);
+      }
+      case 'tool_call': {
+        flushSessionBatcher(sessionId);
+        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
+        const { toolCallId } = update.toolCall;
+        const existing = snapshot.pendingToolCalls.get(toolCallId);
+        const patch = toolCallPatch(update.toolCall);
+        if (update.patchMetadata && patch._meta !== undefined) patch._meta = mergeMetadata(existing?._meta, patch._meta);
+        if (existing) store.updateToolCall(sessionId, toolCallId, patch);
+        else if (update.create) store.upsertToolCall(sessionId, { title: 'Tool call', kind: 'other', status: 'pending', content: [], ...patch, toolCallId });
         break;
-      case 'available_commands_update':
-        store.setAvailableCommands(sessionId, legacyUpdate.availableCommands);
+      }
+      case 'tool_content':
+        flushSessionBatcher(sessionId);
+        if (!snapshot.pendingToolCalls.has(update.toolCallId)) {
+          store.upsertToolCall(sessionId, { toolCallId: update.toolCallId, title: 'Tool call', kind: 'other', status: 'in_progress', content: [] });
+        }
+        store.appendToolCallContent(sessionId, update.toolCallId, update.content);
         break;
+      case 'plan':
+        flushSessionBatcher(sessionId);
+        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
+        if (update.planId !== undefined) store.upsertPlan(sessionId, update.planId, update.entries, update.markdown, update.path);
+        else store.setPlan(sessionId, update.entries);
+        break;
+      case 'plan_removed': store.removePlan(sessionId, update.planId); break;
+      case 'terminal': {
+        const previous = snapshot.terminals.get(update.terminal.terminalId);
+        store.updateTerminal(sessionId, { ...update.terminal, _meta: mergeMetadata(previous?._meta, update.terminal._meta) });
+        break;
+      }
+      case 'terminal_output': store.appendTerminalOutput(sessionId, update.terminalId, update.data); break;
+      case 'config': store.setConfigOptions(sessionId, update.options); break;
+      case 'commands': store.setAvailableCommands(sessionId, update.commands); break;
+      case 'usage':
+        store.setUsage(sessionId, update.patch ? {
+          ...update.usage,
+          cost: update.usage.cost === undefined ? snapshot.usage?.cost : update.usage.cost,
+          _meta: mergeMetadata(snapshot.usage?._meta, update.usage._meta),
+        } : update.usage);
+        break;
+      case 'session_info':
+        acpStore.getState().updateSession(sessionId, {
+          ...('title' in update && { title: update.title ?? undefined }),
+          ...('updatedAt' in update && { updatedAt: update.updatedAt ?? undefined }),
+        });
+        break;
+      case 'notice':
+        flushSessionBatcher(sessionId);
+        store.addMessage(sessionId, { id: generateMsgId(), role: 'agent', timestamp: Date.now(),
+          parts: [{ type: 'notice', title: update.title, description: update.description, severity: update.severity }] });
+        break;
+      case 'subagent': store.updateSubagent(sessionId, update.subagent); break;
     }
   });
 
@@ -467,12 +316,6 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     unsubSession();
     destroyAllBatchers();
   };
-}
-
-function buildCapabilities(
-  clientCapabilities: ClientCapabilities | undefined,
-): ClientCapabilities | undefined {
-  return clientCapabilities;
 }
 
 export function createAcpProvider(
@@ -493,7 +336,7 @@ export function createAcpProvider(
 
     client.setPermissionHandler((req, signal) => {
       const sessStore = sessionStore.getState();
-      return new Promise<RequestPermissionResponse>((resolve) => {
+      return new Promise<PermissionResponse>((resolve) => {
         let settled = false;
         const dismiss = () => {
           permissionReq.reject();
@@ -580,9 +423,8 @@ export function createAcpProvider(
     });
 
     // Connect and initialize
-    await client.connect(config.transport, config.v2);
-    const mergedCaps = buildCapabilities(config.clientCapabilities);
-    const initRes = await client.initialize(config.clientInfo, mergedCaps);
+    await client.connect(config.transport, config.v2, config.v1);
+    const initRes = await client.initialize(config.clientInfo, config.clientCapabilities);
 
     acpStore.getState().updateAgent(config.id, {
       agentInfo: client.agentInfo,

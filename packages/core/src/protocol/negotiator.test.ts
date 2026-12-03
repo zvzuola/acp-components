@@ -25,7 +25,7 @@ describe('protocol negotiation', () => {
     const result = await negotiator.initialize();
     expect(result.protocolVersion).toBe(1);
     expect(createStream).toHaveBeenCalledTimes(2);
-    expect(result.capabilities?.sessionCapabilities?.fork).toEqual({});
+    expect(result.capabilities?.sessionCapabilities?.fork).toBe(true);
     await expect(negotiator.current.forkSession('s', '/tmp')).resolves.toMatchObject({ sessionId: 'fork' });
     expect(onClose).not.toHaveBeenCalled();
     negotiator.close();

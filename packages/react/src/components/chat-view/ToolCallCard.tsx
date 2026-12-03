@@ -129,17 +129,10 @@ export const ToolCallCard = React.memo(function ToolCallCard({ sessionId, toolCa
           {toolCall.content!.map((item, i) => {
             switch (item.type) {
               case 'content': {
-                const c = item as unknown as { content: { type: string; text?: string } };
-                return <pre key={i} className={styles.acpToolCallContentText}>{c.content.text}</pre>;
+                return item.content.type === 'text' ? <pre key={i} className={styles.acpToolCallContentText}>{item.content.text}</pre> : null;
               }
               case 'diff': {
-                const d = item as unknown as {
-                  path?: string;
-                  oldText?: string | null;
-                  newText?: string;
-                  changes?: Array<{ path?: string; oldPath?: string; fileType?: string }>;
-                  patch?: { text?: string } | null;
-                };
+                const d = item;
                 type DiffItem = {
                   path: string;
                   oldText?: string;
@@ -153,7 +146,7 @@ export const ToolCallCard = React.memo(function ToolCallCard({ sessionId, toolCa
                   ? changes.map((change) => ({
                     path: change.path ?? change.oldPath ?? 'unknown path',
                     newText: '',
-                    fileType: change.fileType,
+                    fileType: change.fileType ?? undefined,
                   }))
                   : d.path
                     ? [{ path: d.path, oldText: d.oldText ?? undefined, newText: d.newText ?? '' }]
@@ -174,7 +167,7 @@ export const ToolCallCard = React.memo(function ToolCallCard({ sessionId, toolCa
                 );
               }
               case 'terminal': {
-                const terminalId = (item as unknown as { terminalId: string }).terminalId;
+                const terminalId = item.terminalId;
                 const terminal = terminals.find((entry) => entry.terminalId === terminalId);
                 const output = terminal?.outputBytes
                   ? new TextDecoder().decode(terminal.outputBytes)

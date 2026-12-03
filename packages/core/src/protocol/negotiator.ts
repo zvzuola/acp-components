@@ -1,15 +1,17 @@
-import type { ClientCapabilities, Implementation } from '@agentclientprotocol/sdk/unstable';
+import type { ClientCapabilities, Implementation } from '../types';
 import { V1Adapter } from './v1/adapter';
 import { V2Adapter } from './v2/adapter';
-import type { AcpProtocolVersion, NormalizedInitializeResult, PermissionHandler, ProtocolAdapter, SessionUpdateHandler, V2ClientOptions } from './types';
+import type { AcpProtocolVersion, NormalizedInitializeResult, PermissionHandler, ProtocolAdapter, SessionEventHandler, SessionUpdateHandler, V1ClientOptions, V2ClientOptions } from './types';
 import type { AcpWireStream } from './types';
 
 export interface ProtocolNegotiatorOptions {
   createStream: () => Promise<AcpWireStream>;
   onSessionUpdate: SessionUpdateHandler;
+  onSessionEvent?: SessionEventHandler;
   onPermission: PermissionHandler;
   onClose?: () => void;
   v2?: V2ClientOptions;
+  v1?: V1ClientOptions;
 }
 
 function isProtocolMismatch(error: unknown): boolean {
@@ -84,6 +86,7 @@ export class ProtocolNegotiator {
     this.setAdapter(new V2Adapter({
       stream: stream as never,
       onSessionUpdate: this.options.onSessionUpdate,
+      onSessionEvent: this.options.onSessionEvent,
       onPermission: this.options.onPermission,
       clientOptions: this.options.v2,
     }));
@@ -109,7 +112,9 @@ export class ProtocolNegotiator {
         this.setAdapter(new V1Adapter({
           stream: this.stream as never,
           onSessionUpdate: this.options.onSessionUpdate,
+          onSessionEvent: this.options.onSessionEvent,
           onPermission: this.options.onPermission,
+          clientOptions: this.options.v1,
         }));
         return await this.adapter.initialize(clientInfo, clientCapabilities);
       }

@@ -1,4 +1,4 @@
-import type { SessionId } from '@agentclientprotocol/sdk';
+import type { SessionId } from '../types';
 import { sessionStore } from '../store/sessionStore';
 
 export function respondToPermission(sessionId: SessionId, optionId: string): void {

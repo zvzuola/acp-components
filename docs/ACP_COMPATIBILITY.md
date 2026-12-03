@@ -6,6 +6,38 @@ SDK 2.12.0 includes ACP v1.35 and the ACP v2 beta.4 schema. The v2 wire protocol
 is still experimental. Core uses the unstable entrypoint for each version to
 retain features such as session forking and setup-time configuration options.
 
+## Domain models and native protocol access
+
+The public data models are owned by core in `types/domain.ts`, not aliases of the
+v1 SDK schema. Both adapters map capabilities, session setup and incoming updates
+to these models. Capability markers are booleans (for example
+`capabilities.sessionCapabilities.fork === true`), and string statuses and stop
+reasons also accept future protocol values. `ContentBlock` includes skills and
+an explicit `unknown` variant containing the original type and payload.
+
+`initialize()` returns `InitializeResult` with `agentInfo`, `capabilities`,
+`authMethods` and a version-tagged `raw` source. It no longer returns a fabricated
+v1 `InitializeResponse` for v2 connections. The latest result is also available
+as `client.initialization`. Session setup results retain their native response in
+`raw`; unknown configuration variants remain there even though they do not get
+rendered as select or boolean controls.
+
+Use `client.onSessionEvent()` for the typed, version-independent event stream.
+Use `client.onSessionUpdate()` for the original version-discriminated SDK
+notification; it is not narrowed to v1. Each domain event retains that original
+notification in `raw` too. Core stores foreground activity (including structured
+errors, usage and background work) in `SessionData.foreground`, child session
+patches in `subagents`, and terminal size/cancellation in `terminals`. Unhandled
+informational updates are retained by kind in `protocolUpdates` (up to 64 kinds),
+not interpreted as a v1 event or an unbounded history. Subscribe to the native
+stream for complete histories such as compaction chunks.
+
+Protocol-specific client declarations and handlers belong under
+`AgentConfig.v1` or `AgentConfig.v2`. The shared `clientCapabilities` contains
+host capability settings; legacy v1 filesystem and terminal flags remain accepted
+but should move to `v1.capabilities`. The native `configureApp` callbacks let the
+host register matching handlers before its connection opens.
+
 The built-in v2 flow handles session creation, listing, replay from the start,
 closing, deletion and capability-gated forking. It applies configuration and
 slash-command lists from session setup responses and subsequent updates. The
@@ -21,7 +53,8 @@ submissions separately and reconciles them with confirmed user messages by ID.
 Follow-up submissions go to the v2 agent immediately. V1 retains its local FIFO.
 Use `waitUntilIdle(sessionId)` to observe current v2 foreground activity separately.
 It resolves immediately if the session is already idle or has sent no activity
-updates on this connection. Use `onSessionUpdate()` for stop reasons and errors.
+updates on this connection. Use `onSessionEvent()` for normalized stop reasons
+and errors, or `onSessionUpdate()` for the native notifications.
 Calling it after a receipt is not a guarantee that the work caused by that
 submission has finished: foreground state and insertion are independent.
 V2 `cancel()` resolves when the notification is sent, not when work stops.

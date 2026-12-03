@@ -62,6 +62,15 @@ vi.mock('./client/AcpClient', () => {
       this.onSessionUpdateHandlers.add(handler);
       return () => this.onSessionUpdateHandlers.delete(handler);
     }
+    onSessionEvent(handler: (event: any) => void) {
+      const translate = (notification: any) => handler({
+        sessionId: notification.sessionId,
+        update: notification.protocolVersion === 2 ? normalizeV2Update(notification.update) : normalizeV1Update(notification.update),
+        raw: { protocolVersion: notification.protocolVersion ?? 1, value: notification },
+      });
+      this.onSessionUpdateHandlers.add(translate);
+      return () => this.onSessionUpdateHandlers.delete(translate);
+    }
     onStatusChange(handler: StatusHandler) {
       this.onStatusChangeHandlers.add(handler);
       return () => this.onStatusChangeHandlers.delete(handler);
@@ -100,6 +109,8 @@ import { createAcpProvider } from './provider';
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
+import { normalizeUpdate as normalizeV1Update } from './protocol/v1/normalize';
+import { normalizeUpdate as normalizeV2Update } from './protocol/v2/normalize';
 
 // ---------------------------------------------------------------------------
 // Helpers — ACP notification shape: { sessionId, update: { sessionUpdate, ... } }
@@ -203,6 +214,26 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('ACP v2 session updates', () => {
+  it('stores background work, subagents, terminal capabilities and full errors in the domain model', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    update({ sessionUpdate: 'state_update', state: 'running', background: [{ type: 'terminal', terminalId: 't' }] });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc', status: 'paused', capabilities: { cancel: {} } });
+    update({ sessionUpdate: 'terminal_update', terminalId: 't', size: { cols: 80, rows: 24 }, capabilities: { cancel: {} } });
+    update({ sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Worker', capabilities: { cancel: {} }, state: { state: 'running' } });
+    update({ sessionUpdate: '_custom_progress', progress: 3 });
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', background: [],
+      error: { code: -32603, message: 'failure', data: { retryable: true } }, usage: { totalTokens: 4, inputTokens: 3, outputTokens: 1 } });
+    const data = sessionStore.getState().sessions.get(SID)!;
+    expect(data.foreground).toMatchObject({ background: [], error: { code: -32603, data: { retryable: true } }, usage: { totalTokens: 4 } });
+    expect(data.pendingToolCalls.get('tc')).toMatchObject({ status: 'paused', canCancel: true });
+    expect(data.terminals.get('t')).toMatchObject({ size: { cols: 80, rows: 24 }, canCancel: true });
+    expect(data.subagents.get('child')).toMatchObject({ title: 'Worker', canCancel: true, state: { state: 'running' } });
+    expect(data.protocolUpdates.get('_custom_progress')?.raw).toMatchObject({ protocolVersion: 2, value: { update: { progress: 3 } } });
+    provider.destroy();
+  });
   it('correlates only user echoes and reports idle independently of pending submissions', async () => {
     const { provider, client } = await makeProvider();
     const update = (value: Record<string, unknown>) => {
@@ -220,12 +251,12 @@ describe('ACP v2 session updates', () => {
     update({ sessionUpdate: 'state_update', state: 'running' });
     update({ sessionUpdate: 'state_update', state: 'requires_action' });
     expect(sessionStore.getState().sessions.get(SID)?.isStreaming).toBe(true);
-    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message: 'Model unavailable' } });
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Model unavailable' } });
     const data = sessionStore.getState().sessions.get(SID)!;
     expect(data.isStreaming).toBe(false);
     expect(data.submissions.get('s2')?.state).toEqual({ status: 'pending' });
     expect(data.foregroundError).toBe('Model unavailable');
-    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message: 'Repeated snapshot' } });
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Repeated snapshot' } });
     expect(sessionStore.getState().sessions.get(SID)?.foregroundError).toBe('Model unavailable');
     provider.destroy();
   });
@@ -312,6 +343,14 @@ describe('createAcpProvider — wiring', () => {
 // ---------------------------------------------------------------------------
 
 describe('createAcpProvider — chunk batching', () => {
+  it('does not merge consecutive v1 messages with distinct agent IDs', async () => {
+    const { provider, client } = await makeProvider();
+    emit(client, { sessionUpdate: 'agent_message_chunk', messageId: 'first', content: textBlock('One') });
+    emit(client, { sessionUpdate: 'agent_message_chunk', messageId: 'second', content: textBlock('Two') });
+    await vi.runAllTimersAsync();
+    expect(getMessages().map((message) => message.id)).toEqual(['first', 'second']);
+    provider.destroy();
+  });
   it('buffers consecutive text chunks and flushes them as one merged message after the window', async () => {
     const { provider, client } = await makeProvider();
 

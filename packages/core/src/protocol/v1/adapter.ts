@@ -4,24 +4,16 @@ import {
   type AuthenticateRequest,
   type AuthenticateResponse,
   type CancelNotification,
-  type ClientCapabilities,
   type ClientConnection,
   type ClientContext,
   type CloseSessionRequest,
   type CloseSessionResponse,
   type DeleteSessionRequest,
   type DeleteSessionResponse,
-  type ForkSessionRequest,
-  type ForkSessionResponse,
   type Implementation,
   type InitializeRequest,
   type ListSessionsRequest,
   type ListSessionsResponse,
-  type LoadSessionRequest,
-  type LoadSessionResponse,
-  type NewSessionRequest,
-  type NewSessionResponse,
-  type PromptRequest,
   type PromptResponse,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
@@ -31,13 +23,19 @@ import type {
   NormalizedInitializeResult,
   PermissionHandler,
   ProtocolAdapter,
+  SessionEventHandler,
   SessionUpdateHandler,
+  V1ClientOptions,
 } from '../types';
+import type { ClientCapabilities, ContentBlock, McpServer, SessionCreated, SessionSetup } from '../../types';
+import { normalizeAuth, normalizeCapabilities, normalizeUpdate, toContent, toMcpServers } from './normalize';
 
 export interface V1AdapterOptions {
   stream: Stream;
   onSessionUpdate: SessionUpdateHandler;
+  onSessionEvent?: SessionEventHandler;
   onPermission: PermissionHandler;
+  clientOptions?: V1ClientOptions;
 }
 
 export class V1Adapter implements ProtocolAdapter {
@@ -45,11 +43,14 @@ export class V1Adapter implements ProtocolAdapter {
   private readonly connection: ClientConnection;
   private readonly context: ClientContext;
   private logoutSupported = false;
+  private readonly clientOptions?: V1ClientOptions;
 
   constructor(options: V1AdapterOptions) {
     const app = client({ name: 'acp-components-client' })
       .onNotification(methods.client.session.update, (ctx) => {
-        options.onSessionUpdate({ ...ctx.params, protocolVersion: 1 });
+        const notification = { ...ctx.params, protocolVersion: 1 as const };
+        options.onSessionEvent?.({ sessionId: notification.sessionId, update: normalizeUpdate(notification.update), raw: { protocolVersion: 1, value: notification } });
+        options.onSessionUpdate(notification);
       })
       .onRequest(methods.client.session.requestPermission, (ctx) => {
         return options.onPermission({
@@ -59,6 +60,8 @@ export class V1Adapter implements ProtocolAdapter {
           options: ctx.params.options,
         }, ctx.signal);
       });
+    this.clientOptions = options.clientOptions;
+    this.clientOptions?.configureApp?.(app);
     this.connection = app.connect(options.stream);
     this.context = this.connection.agent;
   }
@@ -71,7 +74,8 @@ export class V1Adapter implements ProtocolAdapter {
     const request: InitializeRequest = {
       protocolVersion: 1,
       clientInfo: clientInfo ?? null,
-      clientCapabilities: clientCapabilities ?? undefined,
+      clientCapabilities: { ...clientCapabilities, ...this.clientOptions?.capabilities,
+        auth: { ...clientCapabilities?.auth, ...this.clientOptions?.capabilities?.auth } },
     };
     const response = await this.context.request(methods.agent.initialize, request);
     if (response.protocolVersion !== 1) {
@@ -81,22 +85,25 @@ export class V1Adapter implements ProtocolAdapter {
     return {
       protocolVersion: 1,
       agentInfo: response.agentInfo ?? clientInfo ?? { name: 'unknown', version: 'unknown' },
-      capabilities: response.agentCapabilities ?? null,
-      authMethods: response.authMethods ?? [],
-      response,
+      capabilities: normalizeCapabilities(response.agentCapabilities),
+      authMethods: (response.authMethods ?? []).map(normalizeAuth),
+      _meta: response._meta,
+      raw: { protocolVersion: 1, value: response },
     };
   }
 
-  newSession(cwd: string, mcpServers: NewSessionRequest['mcpServers'] = []): Promise<NewSessionResponse> {
-    return this.context.request(methods.agent.session.new, { cwd, mcpServers });
+  async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
+    const response = await this.context.request(methods.agent.session.new, { cwd, mcpServers: toMcpServers(mcpServers) });
+    return { ...response, raw: { protocolVersion: 1, value: response } };
   }
 
-  forkSession(sessionId: string, cwd: string, mcpServers: ForkSessionRequest['mcpServers'] = []): Promise<ForkSessionResponse> {
-    return this.context.request(methods.agent.session.fork, { sessionId, cwd, mcpServers });
+  async forkSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
+    const response = await this.context.request(methods.agent.session.fork, { sessionId, cwd, mcpServers: toMcpServers(mcpServers) });
+    return { ...response, raw: { protocolVersion: 1, value: response } };
   }
 
-  prompt(sessionId: string, prompt: PromptRequest['prompt']): Promise<PromptResponse> {
-    return this.context.request(methods.agent.session.prompt, { sessionId, prompt });
+  prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse> {
+    return this.context.request(methods.agent.session.prompt, { sessionId, prompt: prompt.map(toContent) });
   }
 
   async cancel(sessionId: string): Promise<void> {
@@ -111,8 +118,9 @@ export class V1Adapter implements ProtocolAdapter {
     return this.context.request(methods.agent.session.list, params);
   }
 
-  resumeSession(sessionId: string, cwd: string, mcpServers: LoadSessionRequest['mcpServers'] = [], _replayFromStart = false): Promise<LoadSessionResponse> {
-    return this.context.request(methods.agent.session.load, { sessionId, cwd, mcpServers });
+  async resumeSession(sessionId: string, cwd: string, mcpServers: McpServer[] = [], _replayFromStart = false): Promise<SessionSetup> {
+    const response = await this.context.request(methods.agent.session.load, { sessionId, cwd, mcpServers: toMcpServers(mcpServers) });
+    return { ...response, raw: { protocolVersion: 1, value: response } };
   }
 
   setSessionConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<SetSessionConfigOptionResponse> {

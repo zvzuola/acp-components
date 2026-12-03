@@ -1,36 +1,14 @@
-import type {
-  ContentBlock,
-  SessionId,
-  SessionInfo,
-  StopReason,
-  ToolCall,
-  ToolCallUpdate,
-  ToolCallContent,
-  Implementation,
-  AgentCapabilities,
-  SessionUpdate,
-  PermissionOption,
-  ClientCapabilities,
-  PlanEntry,
-  AvailableCommand,
-  PromptResponse,
-  UsageUpdate,
-  SessionConfigOption,
-  PromptCapabilities,
-  SessionConfigSelectOptions,
-  SessionConfigSelectGroup,
-  ToolCallLocation,
-  ToolKind,
-} from '@agentclientprotocol/sdk/unstable';
-import type { AuthMethod as SdkAuthMethod } from '@agentclientprotocol/sdk/unstable';
+import type { ContentBlock, SessionId, SessionInfo, StopReason, ToolCall, ToolCallUpdate, Implementation,
+  AgentCapabilities, AuthMethod, PermissionOption, ClientCapabilities, PlanEntry, PromptResponse, PromptReceipt,
+  SessionConfigOption, TerminalPatch } from './domain';
+export type * from './domain';
 export { RequestError } from '@agentclientprotocol/sdk/unstable';
 import type { AcpTransport } from '../transport/types';
-import type { AcpProtocolVersion, V2ClientOptions } from '../protocol/types';
+import type { AcpProtocolVersion, V1ClientOptions, V2ClientOptions } from '../protocol/types';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
 export type ForegroundState = 'idle' | 'running' | 'requires_action' | 'unknown' | 'unconfirmed';
-export type PromptReceipt = import('@agentclientprotocol/sdk/experimental/v2/unstable').PromptResponse;
 export type PromptResult = PromptResponse | PromptReceipt;
 export type SubmissionState =
   | { status: 'pending' }
@@ -51,7 +29,7 @@ export type MessagePart =
   | { type: 'thought'; thought: ContentBlock[]; expanded?: boolean }
   | { type: 'tool_calls'; toolCalls: ToolCallState[] }
   | { type: 'plan'; plan: PlanEntry[]; planId?: string; markdown?: string; path?: string | null }
-  | { type: 'notice'; title: string; description?: string | null };
+  | { type: 'notice'; title: string; description?: string | null; severity?: string };
 
 export interface Message {
   id: string;
@@ -104,6 +82,9 @@ export interface SessionMeta {
   updatedAt?: string;
   agentId: string;
   loaded: boolean;
+  additionalDirectories?: string[];
+  archived?: boolean | null;
+  _meta?: Record<string, unknown> | null;
 }
 
 export interface AgentConfig {
@@ -112,6 +93,7 @@ export interface AgentConfig {
   transport: TransportConfig;
   clientInfo?: Implementation;
   clientCapabilities?: ClientCapabilities;
+  v1?: V1ClientOptions;
   v2?: V2ClientOptions;
 }
 
@@ -133,29 +115,6 @@ export interface AgentConnection {
    * session has ever been created.
    */
   configOptions?: SessionConfigOption[];
-}
-
-/** Compatibility shape retained for hosts that expose environment-variable login. */
-export interface AuthMethodEnvVar {
-  type: 'env_var';
-  id: string;
-  name: string;
-  description?: string;
-  vars: Array<{
-    name: string;
-    label?: string;
-    optional?: boolean;
-    secret?: boolean;
-  }>;
-}
-
-/** A forward-compatible v2 auth method that the legacy SDK type does not know. */
-export interface AuthMethodExtension {
-  type: string;
-  id: string;
-  name: string;
-  description?: string;
-  [key: string]: unknown;
 }
 
 export interface WorkspaceState {
@@ -184,18 +143,10 @@ export interface PermissionRequest {
 }
 
 /** Agent-owned display terminal state from ACP v2. */
-export interface AgentTerminalState {
-  terminalId: string;
-  command?: string | null;
-  cwd?: string | null;
-  outputBase64?: string | null;
-  /** Metadata attached to the current replacement snapshot, when supplied. */
-  outputMeta?: Record<string, unknown> | null;
+export interface AgentTerminalState extends TerminalPatch {
   /** Decoded bytes for hosts that render a terminal transcript or emulator. */
   outputBytes?: Uint8Array;
-  exitStatus?: Record<string, unknown> | null;
   outputChunks?: string[];
-  _meta?: Record<string, unknown> | null;
 }
 
 export interface FileTreeNode {
@@ -291,6 +242,3 @@ export interface UpdaterState {
   /** Download/install progress in the range 0..1, when applicable */
   progress?: number;
 }
-
-export type { ContentBlock, SessionId, SessionInfo, SessionUpdate, StopReason, ToolCall, ToolCallUpdate, ToolCallContent, Implementation, AgentCapabilities, PermissionOption, ClientCapabilities, PlanEntry, AvailableCommand, PromptResponse, UsageUpdate, SessionConfigOption, PromptCapabilities, SessionConfigSelectOptions, SessionConfigSelectGroup, ToolCallLocation, ToolKind };
-export type AuthMethod = SdkAuthMethod | AuthMethodEnvVar | AuthMethodExtension;

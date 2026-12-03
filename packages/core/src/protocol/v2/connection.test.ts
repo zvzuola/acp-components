@@ -20,20 +20,39 @@ async function connect(promptHandler: acp.AgentRequestHandlersByMethod['session/
   setup?.(app);
   const peer = app.connect({ readable: outgoing.readable, writable: incoming.writable });
   const updates = vi.fn();
+  const events = vi.fn();
   const permission = vi.fn(async () => ({ outcome: { outcome: 'cancelled' as const } }));
-  const adapter = new V2Adapter({ stream: { readable: incoming.readable, writable: outgoing.writable }, onSessionUpdate: updates, onPermission: permission });
+  const adapter = new V2Adapter({ stream: { readable: incoming.readable, writable: outgoing.writable }, onSessionUpdate: updates, onSessionEvent: events, onPermission: permission });
   cleanups.push(() => { adapter.close(); peer.close(); });
   const initialized = await adapter.initialize();
   const notify = (update: acp.SessionUpdate) => peer.client.notify(acp.methods.client.session.update, { sessionId: 's1', update });
-  return { adapter, peer, app, updates, permission, initialized, notify, endIncoming: () => incoming.writable.close() };
+  return { adapter, peer, app, updates, events, permission, initialized, notify, endIncoming: () => incoming.writable.close() };
 }
 
 describe('v2 SDK integration', () => {
+  it('publishes domain events without narrowing v2 data to v1 and retains the native notification', async () => {
+    const { events, updates, notify } = await connect(() => ({ messageId: 'm1' }));
+    const update: acp.SessionUpdate = {
+      sessionUpdate: 'state_update', state: 'idle', stopReason: 'error',
+      error: { code: -32603, message: 'model failed', data: { retryable: true } },
+      usage: { totalTokens: 7, inputTokens: 5, outputTokens: 2 },
+      background: [{ type: 'subagent', sessionId: 'child' }],
+    };
+    await notify(update);
+    await vi.waitFor(() => expect(events).toHaveBeenCalledTimes(1));
+    expect(events.mock.calls[0][0]).toMatchObject({
+      update: { type: 'foreground', activity: { state: 'idle', stopReason: 'error',
+        error: { code: -32603, data: { retryable: true } }, usage: { totalTokens: 7 },
+        background: [{ type: 'subagent', sessionId: 'child' }] } },
+      raw: { protocolVersion: 2, value: { update } },
+    });
+    expect(updates.mock.calls[0][0].update).toEqual(update);
+  });
   it('retains unstable session features and normalizes object capabilities to booleans', async () => {
     const { adapter, initialized } = await connect(() => ({ messageId: 'm1' }), {
       session: { fork: {}, prompt: { image: {}, audio: {} }, mcp: { http: {} } },
     });
-    expect(initialized.capabilities?.sessionCapabilities?.fork).toEqual({});
+    expect(initialized.capabilities?.sessionCapabilities?.fork).toBe(true);
     expect(initialized.capabilities?.promptCapabilities).toMatchObject({ image: true, audio: true, embeddedContext: false });
     expect(adapter.v2Capabilities?.session?.fork).toEqual({});
   });

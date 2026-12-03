@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ContentBlock } from '@agentclientprotocol/sdk';
-import { toLegacyConfigOptions, toV2Content, toV2McpServers } from './adapter';
+import { toV2Content, toV2McpServers } from './adapter';
+import { normalizeConfigOptions } from './normalize';
 
 describe('v2 adapter normalization', () => {
   it('preserves protocol content blocks when sending a prompt', () => {
@@ -37,8 +38,8 @@ describe('v2 adapter normalization', () => {
     expect(toV2McpServers([custom])).toEqual([custom]);
   });
 
-  it('projects v2 config and group ids into the legacy UI shape', () => {
-    expect(toLegacyConfigOptions([{
+  it('projects v2 config and group ids into the domain model', () => {
+    expect(normalizeConfigOptions([{
       configId: 'model',
       type: 'select',
       name: 'Model',

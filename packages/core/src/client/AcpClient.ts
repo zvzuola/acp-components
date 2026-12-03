@@ -2,19 +2,15 @@ import type {
   AgentCapabilities,
   ClientCapabilities,
   Implementation,
-  InitializeResponse,
-  AuthenticateResponse,
-  CloseSessionResponse,
-  DeleteSessionResponse,
-  ForkSessionResponse,
-  ListSessionsResponse,
-  LoadSessionResponse,
-  NewSessionRequest,
-  NewSessionResponse,
-  PromptRequest,
-  SetSessionConfigOptionResponse,
-  RequestPermissionResponse,
-} from '@agentclientprotocol/sdk/unstable';
+  InitializeResult,
+  ContentBlock,
+  SessionCreated,
+  SessionPage,
+  SessionSetup,
+  WithMetadata,
+  PermissionResponse,
+  McpServer,
+} from '../types';
 import { HttpTransport, WebSocketTransport } from '../transport';
 import type { AcpTransport, StdioTransportOptions } from '../transport';
 import type { ConnectionStatus, TransportConfig, PromptResult } from '../types';
@@ -22,9 +18,9 @@ import type { Skill } from '../store/skillStore';
 import { ProtocolNegotiator } from '../protocol';
 import type { AcpProtocolVersion, NormalizedPermissionRequest, ProtocolSessionNotification } from '../protocol';
 import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import type { V2ClientOptions } from '../protocol/types';
+import type { SessionEventHandler, V1ClientOptions, V2ClientOptions } from '../protocol/types';
 
-export type McpServer = NewSessionRequest['mcpServers'][number] | V2.McpServer;
+export type { McpServer } from '../types';
 
 /**
  * Host-injected factory that turns a stdio spawn config into a concrete
@@ -44,7 +40,7 @@ export type TerminalAuthFactory = (options: {
 }) => Promise<void>;
 
 export type SessionUpdateHandler = (update: ProtocolSessionNotification) => void;
-export type PermissionHandler = (request: NormalizedPermissionRequest, signal?: AbortSignal) => Promise<RequestPermissionResponse>;
+export type PermissionHandler = (request: NormalizedPermissionRequest, signal?: AbortSignal) => Promise<PermissionResponse>;
 
 /**
  * A skill entry already normalized to the core `Skill` shape, paired with the
@@ -155,12 +151,15 @@ export class AcpClient {
   private _status: ConnectionStatus = 'disconnected';
   private _agentInfo: Implementation | null = null;
   private _capabilities: AgentCapabilities | null = null;
+  private _initialization: InitializeResult | null = null;
   private _hasSession = false;
   private _clientInfo: Implementation | undefined = undefined;
   private _clientCapabilities: ClientCapabilities | undefined = undefined;
   private v2Options?: V2ClientOptions;
+  private v1Options?: V1ClientOptions;
 
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
+  private sessionEventHandlers = new Set<SessionEventHandler>();
   private permissionHandler: PermissionHandler | null = null;
   private statusHandlers = new Set<(status: ConnectionStatus) => void>();
   private closeHandlers = new Set<() => void>();
@@ -198,6 +197,11 @@ export class AcpClient {
 
   get capabilities(): AgentCapabilities | null {
     return this._capabilities;
+  }
+
+  /** Normalized initialization plus its unmodified, version-tagged source. */
+  get initialization(): InitializeResult | null {
+    return this._initialization;
   }
 
   get hasSession(): boolean {
@@ -256,11 +260,17 @@ export class AcpClient {
     return () => this.sessionUpdateHandlers.delete(handler);
   }
 
+  /** Version-independent events for stores and host UI. */
+  onSessionEvent(handler: SessionEventHandler): () => void {
+    this.sessionEventHandlers.add(handler);
+    return () => this.sessionEventHandlers.delete(handler);
+  }
+
   setPermissionHandler(handler: PermissionHandler): void {
     this.permissionHandler = handler;
   }
 
-  async connect(config: TransportConfig, v2?: V2ClientOptions): Promise<void> {
+  async connect(config: TransportConfig, v2?: V2ClientOptions, v1?: V1ClientOptions): Promise<void> {
     if (this._status === 'connecting') {
       return;
     }
@@ -269,10 +279,12 @@ export class AcpClient {
     }
     this._transportConfig = config;
     this.v2Options = v2;
+    this.v1Options = v1;
     this.closeNotified = false;
     this.setStatus('connecting');
     this._agentInfo = null;
     this._capabilities = null;
+    this._initialization = null;
     this._hasSession = false;
     this.authMethods = [];
 
@@ -297,9 +309,13 @@ export class AcpClient {
       onSessionUpdate: (notification) => {
         for (const h of this.sessionUpdateHandlers) h(notification);
       },
+      onSessionEvent: (event) => {
+        for (const h of this.sessionEventHandlers) h(event);
+      },
       onPermission: (request, signal) => this.handlePermission(request, signal),
       onClose: () => this.notifyClosed(),
       v2,
+      v1,
     });
     try {
       await this.negotiator.connect();
@@ -317,7 +333,7 @@ export class AcpClient {
    * Resolve a `session/request_permission` request. Delegates to the
    * permission handler if set; otherwise decline the request.
    */
-  private async handlePermission(params: NormalizedPermissionRequest, signal?: AbortSignal): Promise<RequestPermissionResponse> {
+  private async handlePermission(params: NormalizedPermissionRequest, signal?: AbortSignal): Promise<PermissionResponse> {
     if (this.permissionHandler) {
       return this.permissionHandler(params, signal);
     }
@@ -326,7 +342,7 @@ export class AcpClient {
     };
   }
 
-  async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<InitializeResponse> {
+  async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<InitializeResult> {
     if (!this.negotiator) throw new Error('Not connected');
 
     this._clientInfo = clientInfo;
@@ -339,24 +355,25 @@ export class AcpClient {
     this._clientCapabilities = effectiveClientCapabilities;
 
     const res = await this.negotiator.initialize(clientInfo, effectiveClientCapabilities);
+    this._initialization = res;
     this._agentInfo = res.agentInfo ?? null;
     this._capabilities = res.capabilities ?? null;
     this._hasSession = res.hasSession ?? !!res.capabilities?.sessionCapabilities?.list;
     this.authMethods = res.authMethods ?? [];
     this.setStatus('connected');
-    return res.response;
+    return res;
   }
 
-  async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<NewSessionResponse> {
-    return this.requireAdapter().newSession(cwd, mcpServers) as Promise<NewSessionResponse>;
+  async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
+    return this.requireAdapter().newSession(cwd, mcpServers);
   }
 
-  async forkSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<ForkSessionResponse> {
-    return this.requireAdapter().forkSession(sessionId, cwd, mcpServers) as Promise<ForkSessionResponse>;
+  async forkSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
+    return this.requireAdapter().forkSession(sessionId, cwd, mcpServers);
   }
 
   /** V1 resolves on completion; v2 resolves on insertion, independently of activity. */
-  async prompt(sessionId: string, prompt: PromptRequest['prompt']): Promise<PromptResult> {
+  async prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResult> {
     return this.requireAdapter().prompt(sessionId, prompt);
   }
 
@@ -371,27 +388,27 @@ export class AcpClient {
     await this.requireAdapter().cancel(sessionId);
   }
 
-  async listSessions(cursor?: string, cwd?: string): Promise<ListSessionsResponse> {
-    return this.requireAdapter().listSessions(cursor, cwd) as Promise<ListSessionsResponse>;
+  async listSessions(cursor?: string, cwd?: string): Promise<SessionPage> {
+    return this.requireAdapter().listSessions(cursor, cwd);
   }
 
-  async loadSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<LoadSessionResponse> {
-    return this.requireAdapter().resumeSession(sessionId, cwd, mcpServers, true) as Promise<LoadSessionResponse>;
+  async loadSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<SessionSetup> {
+    return this.requireAdapter().resumeSession(sessionId, cwd, mcpServers, true);
   }
 
-  async setSessionConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<SetSessionConfigOptionResponse> {
-    return this.requireAdapter().setSessionConfigOption(sessionId, configId, value) as Promise<SetSessionConfigOptionResponse>;
+  async setSessionConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<SessionSetup> {
+    return this.requireAdapter().setSessionConfigOption(sessionId, configId, value);
   }
 
-  async closeSession(sessionId: string): Promise<CloseSessionResponse> {
-    return this.requireAdapter().closeSession(sessionId) as Promise<CloseSessionResponse>;
+  async closeSession(sessionId: string): Promise<WithMetadata> {
+    return this.requireAdapter().closeSession(sessionId);
   }
 
-  async deleteSession(sessionId: string): Promise<DeleteSessionResponse> {
-    return this.requireAdapter().deleteSession(sessionId) as Promise<DeleteSessionResponse>;
+  async deleteSession(sessionId: string): Promise<WithMetadata> {
+    return this.requireAdapter().deleteSession(sessionId);
   }
 
-  async authenticate(methodId: string): Promise<AuthenticateResponse> {
+  async authenticate(methodId: string): Promise<WithMetadata> {
     const authMethod = this.authMethods.find((method) => method.id === methodId);
     if (this.protocolVersion === 2 && authMethod && 'type' in authMethod && authMethod.type === 'terminal') {
       if (this.protocolVersion !== 2) throw new Error('Terminal authentication is only available in ACP v2');
@@ -412,9 +429,9 @@ export class AcpClient {
         args: [...(transport.args ?? []), ...((authMethod as { args?: string[] }).args ?? [])],
         env: { ...transport.env, ...methodEnv },
       });
-      return {} as AuthenticateResponse;
+      return {};
     }
-    return this.requireAdapter().login(methodId) as Promise<AuthenticateResponse>;
+    return this.requireAdapter().login(methodId);
   }
 
   async logout(): Promise<void> {
@@ -468,7 +485,7 @@ export class AcpClient {
     return this.negotiator.current;
   }
 
-  async reconnectWithEnv(additionalEnv: Record<string, string>): Promise<InitializeResponse> {
+  async reconnectWithEnv(additionalEnv: Record<string, string>): Promise<InitializeResult> {
     if (!this._transportConfig) throw new Error('Not connected');
     this.disconnect();
     // Reset status so connect() allows reconnection
@@ -481,7 +498,7 @@ export class AcpClient {
     }
     this._transportConfig = config;
 
-    await this.connect(config, this.v2Options);
+    await this.connect(config, this.v2Options, this.v1Options);
     return this.initialize(this._clientInfo, this._clientCapabilities);
   }
 }

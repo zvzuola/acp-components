@@ -1,6 +1,6 @@
 import { createStore } from 'zustand/vanilla';
 import type { SessionMeta, AgentConnection, WorkspaceState } from '../types';
-import type { SessionId, SessionInfo } from '@agentclientprotocol/sdk';
+import type { SessionId, SessionInfo } from '../types';
 import { sessionStore } from './sessionStore';
 
 interface PendingAuth {
@@ -192,6 +192,9 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
           title: s.title ?? undefined,
           cwd: s.cwd,
           updatedAt: s.updatedAt ?? undefined,
+          additionalDirectories: s.additionalDirectories,
+          archived: s.archived,
+          _meta: s._meta,
           agentId,
           loaded: false,
         });
@@ -220,6 +223,9 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
           title: s.title ?? undefined,
           cwd: s.cwd,
           updatedAt: s.updatedAt ?? undefined,
+          additionalDirectories: s.additionalDirectories,
+          archived: s.archived,
+          _meta: s._meta,
           agentId,
           loaded: false,
         });
