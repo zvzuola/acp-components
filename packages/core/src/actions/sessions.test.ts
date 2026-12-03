@@ -233,6 +233,27 @@ describe('refreshSessions / loadMoreSessions', () => {
     expect([...acpStore.getState().workspaces.get(CWD)!.sessions.keys()]).toEqual(['s1', 's2']);
     expect(acpStore.getState().workspaces.get(CWD)!.sessionListCursors.has(AGENT)).toBe(false);
   });
+
+  it('refreshes away a stale cursor when the agent returns no sessions or next page', async () => {
+    acpStore.getState().appendSessions([{ sessionId: 'old', cwd: CWD }], AGENT, CWD, 'stale');
+    const client = makeFakeClient({ listSessions: vi.fn().mockResolvedValue({ sessions: [] }) });
+    await refreshSessions(client as never, AGENT, CWD);
+    const workspace = acpStore.getState().workspaces.get(CWD)!;
+    expect(workspace.sessions.size).toBe(0);
+    expect(workspace.sessionListCursors.size).toBe(0);
+  });
+
+  it('passes an empty next cursor unchanged and clears it on an empty final page', async () => {
+    const client = makeFakeClient({ listSessions: vi.fn()
+      .mockResolvedValueOnce({ sessions: [{ sessionId: 'first', cwd: CWD }], nextCursor: '' })
+      .mockResolvedValueOnce({ sessions: [], nextCursor: null }) });
+    await refreshSessions(client as never, AGENT, CWD);
+    expect(acpStore.getState().workspaces.get(CWD)!.sessionListCursors.get(AGENT)).toBe('');
+    await loadMoreSessions(client as never, AGENT, CWD, '');
+    expect(client.listSessions).toHaveBeenLastCalledWith('', CWD);
+    expect(acpStore.getState().workspaces.get(CWD)!.sessionListCursors.size).toBe(0);
+    expect(acpStore.getState().workspaces.get(CWD)!.sessions.size).toBe(1);
+  });
 });
 
 describe('setSessionConfigOption', () => {

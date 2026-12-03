@@ -104,7 +104,7 @@ export async function deleteSession(client: AcpClient, sessionId: SessionId): Pr
 export async function refreshSessions(client: AcpClient, agentId: string, cwd: string): Promise<void> {
   const res = await client.listSessions(undefined, cwd);
   acpStore.getState().setSessions(res.sessions, agentId, cwd);
-  if (res.nextCursor) {
+  if (res.nextCursor != null) {
     acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
   }
 }

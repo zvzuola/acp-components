@@ -113,7 +113,7 @@ export class V1Adapter implements ProtocolAdapter {
 
   listSessions(cursor?: string, cwd?: string): Promise<ListSessionsResponse> {
     const params: ListSessionsRequest = {};
-    if (cursor) params.cursor = cursor;
+    if (cursor !== undefined) params.cursor = cursor;
     if (cwd) params.cwd = cwd;
     return this.context.request(methods.agent.session.list, params);
   }

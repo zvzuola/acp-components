@@ -7,6 +7,25 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { cleanups.splice(0).forEach((cleanup) => cleanup()); });
 
 describe('explicit agent protocol', () => {
+  it.each(['v1', 'v2'] as const)('preserves an empty pagination cursor on the %s wire', async (protocol) => {
+    const outgoing = new TransformStream();
+    const incoming = new TransformStream();
+    const stream = { readable: outgoing.readable, writable: incoming.writable };
+    const list = vi.fn(() => ({ sessions: [] }));
+    const peer = protocol === 'v1'
+      ? v1.agent().onRequest(v1.methods.agent.initialize, () => ({ protocolVersion: 1 }))
+        .onRequest(v1.methods.agent.session.list, list).connect(stream)
+      : v2.agent().onRequest(v2.methods.agent.initialize, () => ({ protocolVersion: 2, info: { name: 'test', version: '1' }, capabilities: { session: {} } }))
+        .onRequest(v2.methods.agent.session.list, list).connect(stream);
+    const client = new AcpClient();
+    cleanups.push(() => { client.disconnect(); peer.close(); });
+    await client.connect({ type: 'custom', transport: {
+      connect: async () => ({ readable: incoming.readable, writable: outgoing.writable }), disconnect: () => peer.close(),
+    } }, protocol);
+    await client.initialize();
+    await client.listSessions('', '/workspace');
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ params: expect.objectContaining({ cursor: '', cwd: '/workspace' }) }));
+  });
   it('rejects missing protocol before creating a transport', async () => {
     const connect = vi.fn();
     const client = new AcpClient();

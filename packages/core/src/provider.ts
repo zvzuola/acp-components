@@ -465,7 +465,7 @@ export function createAcpProvider(
       }
       client.listSessions(undefined, cwd).then((res) => {
         acpStore.getState().setSessions(res.sessions, agentId, cwd);
-        if (res.nextCursor) {
+        if (res.nextCursor != null) {
           acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
         }
       }).catch(() => { });
@@ -544,7 +544,7 @@ export function createAcpProvider(
       for (const cwd of knownCwds) {
         client.listSessions(undefined, cwd).then((res) => {
           acpStore.getState().setSessions(res.sessions, config.id, cwd);
-          if (res.nextCursor) {
+          if (res.nextCursor != null) {
             acpStore.getState().appendSessions([], config.id, cwd, res.nextCursor);
           }
         }).catch((err) => {

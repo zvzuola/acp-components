@@ -96,7 +96,7 @@ export function useSessions() {
     const client = getClient(agentId);
     if (!client) return;
     const cursor = acpStore.getState().workspaces.get(cwd)?.sessionListCursors.get(agentId);
-    if (!cursor) return;
+    if (cursor === undefined) return;
     return coreLoadMoreSessions(client, agentId, cwd, cursor);
   }, [getClient]);
 

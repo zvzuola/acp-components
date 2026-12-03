@@ -111,6 +111,8 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
       const nextWorkspaces = new Map(state.workspaces);
       for (const [cwd, ws] of state.workspaces) {
         const nextSessions = new Map(ws.sessions);
+        const cursors = new Map(ws.sessionListCursors);
+        const hadCursor = cursors.delete(id);
         let changed = false;
         for (const [sid, meta] of ws.sessions) {
           if (meta.agentId === id) {
@@ -118,8 +120,8 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
             changed = true;
           }
         }
-        if (changed) {
-          nextWorkspaces.set(cwd, { ...ws, sessions: nextSessions });
+        if (changed || hadCursor) {
+          nextWorkspaces.set(cwd, { ...ws, sessions: nextSessions, sessionListCursors: cursors });
         }
       }
 
@@ -231,7 +233,7 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
         });
       }
       const cursors = new Map(ws.sessionListCursors);
-      if (nextCursor) {
+      if (nextCursor !== null) {
         cursors.set(agentId, nextCursor);
       } else {
         cursors.delete(agentId);
