@@ -38,6 +38,28 @@ beforeEach(() => {
 });
 
 describe('sessionStore — foreground snapshots', () => {
+  it('derives foreground errors from each complete snapshot', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'first' } });
+    expect(getState().foregroundError).toBe('first');
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'second' } });
+    expect(getState().foregroundError).toBe('second');
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error' });
+    expect(getState().foregroundError).toBe('Agent work failed');
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'end_turn' });
+    expect(getState().foregroundError).toBeNull();
+  });
+
+  it('exposes an error from the first mirrored child snapshot', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.updateSubagent(SID, { sessionId: 'child', state: {
+      state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Worker failed' },
+    } });
+    expect(sessionStore.getState().sessions.get('child')?.foregroundError).toBe('Worker failed');
+  });
+
   it('keeps all public state representations in sync for legacy streaming and manual state changes', () => {
     const store = sessionStore.getState();
     store.ensureSession(SID);

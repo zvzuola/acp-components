@@ -158,6 +158,14 @@ export class V2Adapter implements ProtocolAdapter {
   private agentAuthMethodIds = new Set<string>();
   private hasAuthMethods = false;
 
+  private updateSessionState(sessionId: string, state: string): void {
+    this.sessionStates.set(sessionId, state);
+    if (state !== 'idle') return;
+    const waiters = this.idleWaiters.get(sessionId);
+    this.idleWaiters.delete(sessionId);
+    for (const waiter of waiters ?? []) waiter.resolve();
+  }
+
   constructor(options: V2AdapterOptions) {
     const publish = (params: acp.UpdateSessionNotification) => {
       const notification = { ...params, protocolVersion: 2 as const };
@@ -169,12 +177,9 @@ export class V2Adapter implements ProtocolAdapter {
       .onNotification(acp.methods.client.session.update, (ctx) => {
         const notification = ctx.params;
         if (acp.SessionUpdate.isStateUpdate(notification.update)) {
-          this.sessionStates.set(notification.sessionId, notification.update.state);
-          if (acp.StateUpdate.isIdle(notification.update)) {
-            const waiters = this.idleWaiters.get(notification.sessionId);
-            this.idleWaiters.delete(notification.sessionId);
-            for (const waiter of waiters ?? []) waiter.resolve();
-          }
+          this.updateSessionState(notification.sessionId, notification.update.state);
+        } else if (acp.SessionUpdate.isSubagentUpdate(notification.update) && notification.update.state !== undefined) {
+          this.updateSessionState(notification.update.sessionId, notification.update.state?.state ?? 'unconfirmed');
         }
         publish(notification);
       })

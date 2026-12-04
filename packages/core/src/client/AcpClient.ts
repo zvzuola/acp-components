@@ -32,7 +32,7 @@ export type { McpServer } from '../types';
  */
 export type StdioTransportFactory = (options: StdioTransportOptions) => AcpTransport;
 
-/** Host-native runner for ACP v2 terminal authentication. */
+/** Host-native runner for ACP terminal authentication. */
 export type TerminalAuthFactory = (options: {
   command: string;
   args?: string[];
@@ -401,8 +401,7 @@ export class AcpClient {
 
   async authenticate(methodId: string): Promise<WithMetadata> {
     const authMethod = this.authMethods.find((method) => method.id === methodId);
-    if (this.protocolVersion === 2 && authMethod && 'type' in authMethod && authMethod.type === 'terminal') {
-      if (this.protocolVersion !== 2) throw new Error('Terminal authentication is only available in ACP v2');
+    if (authMethod && 'type' in authMethod && authMethod.type === 'terminal') {
       if (!this.terminalAuthFactory) throw new Error('Terminal authentication requires a host process capability');
       const transport = this._transportConfig;
       if (!transport || transport.type !== 'stdio') {

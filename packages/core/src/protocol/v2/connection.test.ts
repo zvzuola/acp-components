@@ -130,6 +130,59 @@ describe('v2 SDK integration', () => {
     expect(adapter.isSessionRunning('s1')).toBe(true);
   });
 
+  it('tracks mirrored child state and resolves child idle observations', async () => {
+    const { adapter, peer, events } = await connect(() => ({ messageId: 'm1' }));
+    await peer.client.notify(acp.methods.client.session.update, {
+      sessionId: 'parent',
+      update: { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'running' } },
+    });
+    await vi.waitFor(() => expect(adapter.isSessionRunning('child')).toBe(true));
+
+    const resolved = vi.fn();
+    const idle = adapter.waitUntilIdle('child').then(resolved);
+    await peer.client.notify(acp.methods.client.session.update, {
+      sessionId: 'parent',
+      update: { sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Worker' },
+    });
+    await vi.waitFor(() => expect(events).toHaveBeenCalledTimes(2));
+    expect(adapter.isSessionRunning('child')).toBe(true);
+    expect(resolved).not.toHaveBeenCalled();
+    await peer.client.notify(acp.methods.client.session.update, {
+      sessionId: 'parent',
+      update: { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'idle', stopReason: 'end_turn' } },
+    });
+    await idle;
+    expect(adapter.isSessionRunning('child')).toBe(false);
+    expect(resolved).toHaveBeenCalledOnce();
+  });
+
+  it('clears mirrored child state without treating it as idle and rejects waiters on disconnect', async () => {
+    const { adapter, notify, events, endIncoming } = await connect(() => ({ messageId: 'm1' }));
+    await notify({ sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'requires_action' } });
+    await vi.waitFor(() => expect(adapter.isSessionRunning('child')).toBe(true));
+    const resolved = vi.fn();
+    const idle = adapter.waitUntilIdle('child').then(resolved);
+    const assertion = expect(idle).rejects.toThrow(/closed/);
+    await notify({ sessionUpdate: 'subagent_update', sessionId: 'child', state: null });
+    await vi.waitFor(() => expect(events).toHaveBeenCalledTimes(2));
+    expect(adapter.isSessionRunning('child')).toBe(false);
+    expect(resolved).not.toHaveBeenCalled();
+    await endIncoming();
+    await assertion;
+  });
+
+  it('resolves a child idle observation from a direct report after a mirrored running state', async () => {
+    const { adapter, notify, peer } = await connect(() => ({ messageId: 'm1' }));
+    await notify({ sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'running' } });
+    await vi.waitFor(() => expect(adapter.isSessionRunning('child')).toBe(true));
+    const idle = adapter.waitUntilIdle('child');
+    await peer.client.notify(acp.methods.client.session.update, {
+      sessionId: 'child', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+    });
+    await idle;
+    expect(adapter.isSessionRunning('child')).toBe(false);
+  });
+
   it('validates MCP capability, duplicate names and absolute stdio paths before sending', async () => {
     const { adapter } = await connect(() => ({ messageId: 'm1' }), { session: { mcp: { stdio: {} } } });
     expect(() => adapter.newSession('/tmp', [{ type: 'http', name: 'h', url: 'https://example.com' }])).toThrow(/Unsupported MCP/);

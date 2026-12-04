@@ -3,7 +3,7 @@ import type { StdioTransportFactory, TerminalAuthFactory } from './client/AcpCli
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
-import type { AcpHost, AgentConfig, ContentBlock, PermissionRequest, PermissionResponse, ToolCallState, ToolCallUpdate } from './types';
+import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, ToolCallState, ToolCallUpdate } from './types';
 import { mergeMetadata } from './protocol/metadata';
 
 function generateMsgId(): string {
@@ -188,6 +188,24 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     if (Object.keys(cache).length === 0) lastMsgIdBySession.delete(sessionId);
   }
 
+  function trackForeground(sessionId: string, activity: ForegroundActivity | null): void {
+    flushSessionBatcher(sessionId);
+    const store = sessionStore.getState();
+    const { state, stopReason } = activity ?? { state: 'unconfirmed' };
+    if ((state === 'running' || state === 'requires_action') && !activeForeground.has(sessionId)) {
+      activeForeground.set(sessionId, store.sessions.get(sessionId)?.messages.length ?? 0);
+    }
+    if (state === 'idle' || activity === null) {
+      const start = activeForeground.get(sessionId);
+      activeForeground.delete(sessionId);
+      if (state === 'idle' && start !== undefined && stopReason && stopReason !== 'end_turn') {
+        const id = store.sessions.get(sessionId)?.messages.slice(start)
+          .reverse().find((message) => message.role === 'agent')?.id;
+        if (id) store.setStopReason(sessionId, stopReason, id);
+      }
+    }
+  }
+
   const unsubSession = client.onSessionEvent(({ sessionId, update, raw }) => {
     const store = sessionStore.getState();
     if (update.type === 'unhandled') {
@@ -233,21 +251,8 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
         break;
       }
       case 'foreground': {
-        flushSessionBatcher(sessionId);
         const { activity } = update;
-        const { state, stopReason } = activity;
-        if ((state === 'running' || state === 'requires_action') && !activeForeground.has(sessionId)) {
-          activeForeground.set(sessionId, sessionStore.getState().sessions.get(sessionId)!.messages.length);
-        }
-        if (state === 'idle') {
-          const start = activeForeground.get(sessionId);
-          activeForeground.delete(sessionId);
-          if (start !== undefined && stopReason && stopReason !== 'end_turn') {
-            const id = sessionStore.getState().sessions.get(sessionId)!.messages.slice(start)
-              .reverse().find((message) => message.role === 'agent')?.id;
-            if (id) store.setStopReason(sessionId, stopReason, id);
-          }
-        }
+        trackForeground(sessionId, activity);
         store.setForegroundActivity(sessionId, activity);
         break;
       }
@@ -302,12 +307,16 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
         store.addMessage(sessionId, { id: generateMsgId(), role: 'agent', timestamp: Date.now(),
           parts: [{ type: 'notice', title: update.title, description: update.description, severity: update.severity }] });
         break;
-      case 'subagent': store.updateSubagent(sessionId, update.subagent); break;
+      case 'subagent':
+        if (update.subagent.state !== undefined) trackForeground(update.subagent.sessionId, update.subagent.state);
+        store.updateSubagent(sessionId, update.subagent);
+        break;
     }
   });
 
   const unsubClose = client.onClose(() => {
-    for (const sessionId of activeForeground.keys()) sessionStore.getState().setForegroundState(sessionId, 'unconfirmed');
+    const store = sessionStore.getState();
+    for (const sessionId of activeForeground.keys()) store.setForegroundState(sessionId, 'unconfirmed');
     activeForeground.clear();
   });
 

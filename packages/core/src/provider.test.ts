@@ -232,6 +232,39 @@ describe('ACP v2 session updates', () => {
     expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual({ state: 'running', _meta: undefined, background: undefined });
     provider.destroy();
   });
+
+  it('marks mirrored child activity as unconfirmed when the client closes', async () => {
+    const { provider, client } = await makeProvider();
+    for (const handler of client.onSessionUpdateHandlers) {
+      handler({ sessionId: SID, protocolVersion: 2, update: {
+        sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'running' },
+      } });
+    }
+    expect(sessionStore.getState().sessions.get('child')?.foregroundState).toBe('running');
+    fireClose(client);
+    expect(sessionStore.getState().sessions.get('child')?.foregroundState).toBe('unconfirmed');
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual({ state: 'unconfirmed' });
+    provider.destroy();
+  });
+
+  it('applies mirrored child outcomes once and keeps unrelated clients unchanged on close', async () => {
+    const { provider, client } = await makeProvider();
+    const notify = (sessionId: string, update: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId, protocolVersion: 2, update });
+    };
+    sessionStore.getState().ensureSession('unrelated');
+    sessionStore.getState().setForegroundState('unrelated', 'running');
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'running' } });
+    notify('child', { sessionUpdate: 'agent_message', messageId: 'answer', content: [textBlock('Partial')] });
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'idle', stopReason: 'max_tokens' } });
+    expect(sessionStore.getState().sessions.get('child')?.messages[0].stopReason).toBe('max_tokens');
+    notify('child', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' });
+    expect(sessionStore.getState().sessions.get('child')?.messages[0].stopReason).toBe('max_tokens');
+    fireClose(client);
+    expect(sessionStore.getState().sessions.get('child')?.foregroundState).toBe('idle');
+    expect(sessionStore.getState().sessions.get('unrelated')?.foregroundState).toBe('running');
+    provider.destroy();
+  });
   it('stores background work, subagents, terminal capabilities and full errors in the domain model', async () => {
     const { provider, client } = await makeProvider();
     const update = (value: Record<string, unknown>) => {
@@ -275,7 +308,7 @@ describe('ACP v2 session updates', () => {
     expect(data.submissions.get('s2')?.state).toEqual({ status: 'pending' });
     expect(data.foregroundError).toBe('Model unavailable');
     update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Repeated snapshot' } });
-    expect(sessionStore.getState().sessions.get(SID)?.foregroundError).toBe('Model unavailable');
+    expect(sessionStore.getState().sessions.get(SID)?.foregroundError).toBe('Repeated snapshot');
     provider.destroy();
   });
   it('keeps same-ID messages and thoughts separate and patches metadata by key', async () => {

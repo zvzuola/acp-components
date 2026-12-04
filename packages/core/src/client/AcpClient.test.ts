@@ -57,4 +57,47 @@ describe('explicit agent protocol', () => {
     expect(spawn).toHaveBeenLastCalledWith(expect.objectContaining({ env: { KEEP: 'yes', TOKEN: 'value' } }));
     expect(elicitForm).not.toHaveBeenCalled();
   });
+
+  it.each(['v1', 'v2'] as const)('runs %s terminal authentication through the host process, not an RPC', async (protocol) => {
+    const outgoing = new TransformStream();
+    const incoming = new TransformStream();
+    const stream = { readable: outgoing.readable, writable: incoming.writable };
+    const runner = vi.fn(async () => {});
+    const authenticate = vi.fn(async () => ({}));
+    const initializeV1: v1.AgentRequestHandlersByMethod['initialize'] = (ctx) => {
+      expect(ctx.params.clientCapabilities?.auth?.terminal).toBe(true);
+      return {
+        protocolVersion: 1,
+        authMethods: [{ type: 'terminal' as const, id: 'login', name: 'Login', args: ['login'], env: { MODE: 'interactive' } }],
+      };
+    };
+    const peer = protocol === 'v1'
+      ? v1.agent().onRequest(v1.methods.agent.initialize, initializeV1)
+        .onRequest(v1.methods.agent.authenticate, authenticate).connect(stream)
+      : v2.agent().onRequest(v2.methods.agent.initialize, ({ params }) => {
+        expect(params.capabilities?.auth?.terminal).toEqual({});
+        return {
+          protocolVersion: 2, info: { name: 'test', version: '1' },
+          authMethods: [{ type: 'terminal', methodId: 'login', name: 'Login', args: ['login'], env: [{ name: 'MODE', value: 'interactive' }] }],
+        };
+      }).onRequest(v2.methods.agent.auth.login, authenticate).connect(stream);
+    const client = new AcpClient();
+    cleanups.push(() => { client.disconnect(); peer.close(); });
+    client.setStdioTransportFactory(() => ({
+      connect: async () => ({ readable: incoming.readable, writable: outgoing.writable }),
+      disconnect: () => peer.close(),
+    }));
+    client.setTerminalAuthFactory(runner);
+    await client.connect({ type: 'stdio', command: 'agent', args: ['acp'], env: { BASE: 'yes', MODE: 'base' } }, protocol);
+    await client.initialize();
+    await client.authenticate('login');
+
+    expect(runner).toHaveBeenCalledWith({
+      command: 'agent',
+      args: ['acp', 'login'],
+      env: { BASE: 'yes', MODE: 'interactive' },
+    });
+    expect(runner).toHaveBeenCalledOnce();
+    expect(authenticate).not.toHaveBeenCalled();
+  });
 });

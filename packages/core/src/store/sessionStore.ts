@@ -108,8 +108,7 @@ function applyForegroundActivity(data: SessionData, activity: ForegroundActivity
     foreground: { ...activity },
     foregroundState: state === 'idle' || state === 'running' || state === 'requires_action' || state === 'unconfirmed' ? state : 'unknown',
     isStreaming: state === 'running' || state === 'requires_action',
-    foregroundError: data.foreground.state === 'idle' && state === 'idle' ? data.foregroundError
-      : error ?? (state === 'running' ? null : data.foregroundError),
+    foregroundError: error ?? null,
   };
 }
 
