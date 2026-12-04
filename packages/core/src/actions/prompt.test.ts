@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { sendPrompt, cancelPrompt, queuePrompt, dequeuePrompt } from './prompt';
 import { sessionStore } from '../store/sessionStore';
-import type { PromptResponse } from '@agentclientprotocol/sdk';
+import type { PromptResponse } from '@agentclientprotocol/sdk/unstable';
 import type { ContentBlock } from '@agentclientprotocol/sdk';
 
 /** Minimal fake AcpClient — only the surface area that `prompt.ts` touches. */
@@ -22,6 +22,15 @@ beforeEach(() => {
 });
 
 describe('sendPrompt', () => {
+  it('reports matching foreground states at v1 prompt start and completion', async () => {
+    let finish!: (result: PromptResponse) => void;
+    const client = { prompt: vi.fn(() => new Promise<PromptResponse>((resolve) => { finish = resolve; })), cancel: vi.fn() };
+    const result = sendPrompt(client as unknown as Parameters<typeof sendPrompt>[0], SID, [textBlock]);
+    expect(sessionStore.getState().sessions.get(SID)).toMatchObject({ isStreaming: true, foregroundState: 'running', foreground: { state: 'running' } });
+    finish({ stopReason: 'end_turn' });
+    await result;
+    expect(sessionStore.getState().sessions.get(SID)).toMatchObject({ isStreaming: false, foregroundState: 'idle', foreground: { state: 'idle' } });
+  });
   it('adds a user message, flips streaming on, then off after success', async () => {
     const res: PromptResponse = { stopReason: 'end_turn', usage: null };
     const client: FakePromptClient = { prompt: vi.fn().mockResolvedValue(res), cancel: vi.fn() };
@@ -86,6 +95,110 @@ describe('cancelPrompt', () => {
     const client: FakePromptClient = { prompt: vi.fn(), cancel: vi.fn().mockResolvedValue(undefined) };
     await cancelPrompt(client as unknown as Parameters<typeof cancelPrompt>[0], SID);
     expect(client.cancel).toHaveBeenCalledWith(SID);
+  });
+});
+
+describe('v2 receipt submissions', () => {
+  function makeClient() {
+    const abort = new AbortController();
+    return { protocolVersion: 2, signal: abort.signal, abort, prompt: vi.fn(), cancel: vi.fn() };
+  }
+
+  it('returns acceptance without creating a history entry or changing foreground activity', async () => {
+    const client = makeClient();
+    client.prompt.mockResolvedValue({ messageId: 'm1' });
+    sessionStore.getState().ensureSession(SID);
+    sessionStore.getState().setForegroundState(SID, 'running');
+    await expect(sendPrompt(client as never, SID, [textBlock])).resolves.toEqual({ messageId: 'm1' });
+    const data = sessionStore.getState().sessions.get(SID)!;
+    expect(data.messages).toEqual([]);
+    expect(data.foregroundState).toBe('running');
+    expect([...data.submissions.values()][0].state).toEqual({ status: 'accepted', receipt: { messageId: 'm1' }, echoed: false });
+  });
+
+  it('matches an echo received before acceptance by ID, not text', async () => {
+    const client = makeClient();
+    client.prompt.mockImplementation(async () => {
+      sessionStore.getState().addMessage(SID, { id: 'local', protocolMessageId: 'm1', role: 'user', parts: [], timestamp: 0 });
+      return { messageId: 'm1' };
+    });
+    await sendPrompt(client as never, SID, [textBlock]);
+    expect([...sessionStore.getState().sessions.get(SID)!.submissions.values()][0].state).toMatchObject({ status: 'accepted', echoed: true });
+  });
+
+  it('allows overlapping v2 submissions while running instead of putting them in the local FIFO', async () => {
+    const client = makeClient();
+    let acceptFirst!: (value: { messageId: string }) => void;
+    client.prompt.mockImplementationOnce(() => new Promise((resolve) => { acceptFirst = resolve; })).mockResolvedValueOnce({ messageId: 'm2' });
+    sessionStore.getState().ensureSession(SID);
+    sessionStore.getState().setForegroundState(SID, 'running');
+    const first = queuePrompt(client as never, SID, [textBlock]);
+    await expect(queuePrompt(client as never, SID, [textBlock])).resolves.toEqual({ messageId: 'm2' });
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+    expect(sessionStore.getState().sessions.get(SID)?.queuedMessages).toHaveLength(0);
+    acceptFirst({ messageId: 'm1' });
+    await first;
+    expect([...sessionStore.getState().sessions.get(SID)!.submissions.values()].map(({ state }) => state)).toMatchObject([
+      { status: 'accepted', receipt: { messageId: 'm1' } }, { status: 'accepted', receipt: { messageId: 'm2' } },
+    ]);
+  });
+
+  it('leaves reported activity unchanged on a rejected submission', async () => {
+    const client = makeClient();
+    client.prompt.mockRejectedValue(new Error('rejected'));
+    sessionStore.getState().ensureSession(SID);
+    sessionStore.getState().setForegroundState(SID, 'requires_action');
+    await expect(sendPrompt(client as never, SID, [textBlock])).rejects.toThrow('rejected');
+    const data = sessionStore.getState().sessions.get(SID)!;
+    expect(data.foregroundState).toBe('requires_action');
+    expect([...data.submissions.values()][0].state).toEqual({ status: 'failed', error: 'rejected' });
+  });
+
+  it('does not infer running from a pending submission or success from a lost connection', async () => {
+    const client = makeClient();
+    client.prompt.mockImplementation(() => new Promise((_resolve, reject) => {
+      client.signal.addEventListener('abort', () => reject(new Error('closed')), { once: true });
+    }));
+    const result = sendPrompt(client as never, SID, [textBlock]);
+    expect(sessionStore.getState().sessions.get(SID)?.isStreaming).toBe(false);
+    client.abort.abort();
+    await expect(result).rejects.toThrow('closed');
+    const data = sessionStore.getState().sessions.get(SID)!;
+    expect([...data.submissions.values()][0].state).toEqual({ status: 'disconnected' });
+    expect(data.foregroundState).toBe('unconfirmed');
+  });
+
+  it('retains a confirmed receipt when disconnect happens before the user echo', async () => {
+    const client = makeClient();
+    client.prompt.mockResolvedValue({ messageId: 'm1' });
+    await sendPrompt(client as never, SID, [textBlock]);
+    client.abort.abort();
+    expect([...sessionStore.getState().sessions.get(SID)!.submissions.values()][0].state).toEqual({ status: 'disconnected', receipt: { messageId: 'm1' } });
+    expect(client.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('still tracks an earlier outstanding receipt after the latest failure is dismissed', async () => {
+    const client = makeClient();
+    client.prompt.mockResolvedValueOnce({ messageId: 'm1' }).mockRejectedValueOnce(new Error('rejected'));
+    await sendPrompt(client as never, SID, [textBlock]);
+    await expect(sendPrompt(client as never, SID, [textBlock])).rejects.toThrow('rejected');
+    const store = sessionStore.getState();
+    const failed = [...store.sessions.get(SID)!.submissions.values()].find(({ state }) => state.status === 'failed')!;
+    store.dismissSubmission(SID, failed.id);
+    client.abort.abort();
+    expect([...sessionStore.getState().sessions.get(SID)!.submissions.values()][0].state).toEqual({ status: 'disconnected', receipt: { messageId: 'm1' } });
+  });
+
+  it('does not modify a reset session when an old response arrives', async () => {
+    const client = makeClient();
+    let accept!: (value: { messageId: string }) => void;
+    client.prompt.mockImplementation(() => new Promise((resolve) => { accept = resolve; }));
+    const result = sendPrompt(client as never, SID, [textBlock]);
+    sessionStore.getState().resetSession(SID);
+    accept({ messageId: 'm1' });
+    await result;
+    expect(sessionStore.getState().sessions.get(SID)?.submissions.size).toBe(0);
+    expect(sessionStore.getState().sessions.get(SID)?.foregroundState).toBe('idle');
   });
 });
 

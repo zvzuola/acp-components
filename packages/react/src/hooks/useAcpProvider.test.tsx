@@ -53,7 +53,7 @@ vi.mock('../context/PlatformContext', () => ({
 
 // Import AFTER the mocks are registered.
 import { useAcpProvider } from './useAcpProvider';
-import { acpStore } from '@acp-components/core';
+import { acpStore, createAcpProvider } from '@acp-components/core';
 
 function resetAcpStore() {
   acpStore.setState({
@@ -76,6 +76,12 @@ beforeEach(() => {
 });
 
 describe('useAcpProvider — singleton lifecycle (StrictMode-safe)', () => {
+  it('passes a restricted ACP host instead of the complete Platform object', () => {
+    vi.mocked(createAcpProvider).mockClear();
+    const { unmount } = renderHook(() => useAcpProvider({ agents: [] }));
+    expect(createAcpProvider).toHaveBeenCalledWith({ agents: [] }, expect.any(Function), null, {});
+    unmount();
+  });
   it('does NOT destroy the provider on unmount', () => {
     const { unmount } = renderHook(() => useAcpProvider({ agents: [] }));
     // Subscribed once on mount.

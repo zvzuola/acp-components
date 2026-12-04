@@ -1,11 +1,20 @@
 import { createStore } from 'zustand/vanilla';
-import type { Message, ToolCallState, PermissionRequest, QueuedMessage } from '../types';
-import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand } from '@agentclientprotocol/sdk';
+import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, QueuedMessage, ForegroundState, PromptSubmission, SubmissionState } from '../types';
+import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, ToolCallContent,
+  ForegroundActivity, Subagent, SessionEvent } from '../types';
 import { generateId } from '../utils/id';
+import { mergeMetadata } from '../protocol/metadata';
 
-interface SessionData {
+export interface SessionData {
   messages: Message[];
   isStreaming: boolean;
+  foregroundState: ForegroundState;
+  foregroundError: string | null;
+  foreground: ForegroundActivity;
+  subagents: Map<string, Subagent>;
+  /** Last native event for every informational/unknown update kind. */
+  protocolUpdates: Map<string, SessionEvent>;
+  submissions: Map<string, PromptSubmission>;
   pendingToolCalls: Map<string, ToolCallState>;
   pendingPermissions: PermissionRequest[];
   plan: PlanEntry[];
@@ -13,9 +22,10 @@ interface SessionData {
   configOptions: SessionConfigOption[];
   availableCommands: AvailableCommand[];
   queuedMessages: QueuedMessage[];
+  terminals: Map<string, AgentTerminalState>;
 }
 
-interface SessionStoreState {
+export interface SessionStoreState {
   sessions: Map<SessionId, SessionData>;
 
   ensureSession: (id: SessionId) => void;
@@ -26,10 +36,22 @@ interface SessionStoreState {
   updateMessage: (sessionId: SessionId, id: string, update: Partial<Message>) => void;
   appendContent: (sessionId: SessionId, messageId: string, role: Message['role'], block: ContentBlock) => void;
   appendThought: (sessionId: SessionId, messageId: string, role: Message['role'], block: ContentBlock) => void;
+  replaceContent: (sessionId: SessionId, messageId: string, role: Message['role'], content: ContentBlock[] | null | undefined) => void;
+  replaceThought: (sessionId: SessionId, messageId: string, content: ContentBlock[] | null | undefined) => void;
   setIsStreaming: (sessionId: SessionId, v: boolean) => void;
-  setStopReason: (sessionId: SessionId, r: StopReason) => void;
+  setForegroundState: (sessionId: SessionId, state: ForegroundState, error?: string | null) => void;
+  setForegroundActivity: (sessionId: SessionId, activity: ForegroundActivity) => void;
+  updateSubagent: (sessionId: SessionId, subagent: Subagent) => void;
+  retainProtocolUpdate: (sessionId: SessionId, event: SessionEvent) => void;
+  addSubmission: (sessionId: SessionId, submission: PromptSubmission) => void;
+  settleSubmission: (sessionId: SessionId, id: string, state: SubmissionState) => void;
+  observeSubmissionEcho: (sessionId: SessionId, messageId: string) => void;
+  disconnectSubmissions: (sessionId: SessionId, submissionIds: ReadonlySet<string>) => void;
+  dismissSubmission: (sessionId: SessionId, id: string) => void;
+  setStopReason: (sessionId: SessionId, r: StopReason, messageId?: string) => void;
   upsertToolCall: (sessionId: SessionId, tc: ToolCallState) => void;
   updateToolCall: (sessionId: SessionId, id: string, update: Partial<ToolCallState>) => void;
+  appendToolCallContent: (sessionId: SessionId, id: string, block: ToolCallContent) => void;
   addPermissionRequest: (sessionId: SessionId, req: PermissionRequest) => void;
   removePermissionRequest: (sessionId: SessionId, requestId?: string) => void;
   /**
@@ -41,6 +63,8 @@ interface SessionStoreState {
    */
   rejectAllPermissions: (sessionId: SessionId) => void;
   setPlan: (sessionId: SessionId, entries: PlanEntry[]) => void;
+  upsertPlan: (sessionId: SessionId, planId: string, entries: PlanEntry[], markdown?: string, path?: string | null) => void;
+  removePlan: (sessionId: SessionId, planId: string) => void;
   setUsage: (sessionId: SessionId, usage: UsageUpdate) => void;
   setConfigOptions: (sessionId: SessionId, configOptions: SessionConfigOption[]) => void;
   setAvailableCommands: (sessionId: SessionId, commands: AvailableCommand[]) => void;
@@ -50,12 +74,20 @@ interface SessionStoreState {
   dequeueMessage: (sessionId: SessionId, queuedId: string) => void;
   /** Remove and return the head of the queue (FIFO). Returns undefined when empty. */
   shiftQueuedMessage: (sessionId: SessionId) => QueuedMessage | undefined;
+  updateTerminal: (sessionId: SessionId, update: AgentTerminalState) => void;
+  appendTerminalOutput: (sessionId: SessionId, terminalId: string, data: string) => void;
 }
 
 function createSessionData(): SessionData {
   return {
     messages: [],
     isStreaming: false,
+    foregroundState: 'idle',
+    foregroundError: null,
+    foreground: { state: 'idle' },
+    subagents: new Map(),
+    protocolUpdates: new Map(),
+    submissions: new Map(),
     pendingToolCalls: new Map(),
     pendingPermissions: [],
     plan: [],
@@ -63,7 +95,35 @@ function createSessionData(): SessionData {
     configOptions: [],
     availableCommands: [],
     queuedMessages: [],
+    terminals: new Map(),
   };
+}
+
+function applyForegroundActivity(data: SessionData, activity: ForegroundActivity): SessionData {
+  const state = activity.state;
+  const error = activity.stopReason === 'error' ? activity.error?.message ?? 'Agent work failed' : undefined;
+  return {
+    ...data,
+    // State metadata belongs to this snapshot, unlike entity metadata patches.
+    foreground: { ...activity },
+    foregroundState: state === 'idle' || state === 'running' || state === 'requires_action' || state === 'unconfirmed' ? state : 'unknown',
+    isStreaming: state === 'running' || state === 'requires_action',
+    foregroundError: error ?? null,
+  };
+}
+
+/** A child's direct report and its parent mirror describe the same snapshot. */
+function withForegroundActivity(sessions: Map<SessionId, SessionData>, sessionId: SessionId, activity: ForegroundActivity | null): Map<SessionId, SessionData> {
+  const next = new Map(sessions);
+  next.set(sessionId, applyForegroundActivity(sessions.get(sessionId) ?? createSessionData(), activity ?? { state: 'unconfirmed' }));
+  for (const [parentId, parent] of next) {
+    const child = parent.subagents.get(sessionId);
+    if (!child) continue;
+    const subagents = new Map(parent.subagents);
+    subagents.set(sessionId, { ...child, state: activity });
+    next.set(parentId, { ...parent, subagents });
+  }
+  return next;
 }
 
 /**
@@ -84,6 +144,31 @@ function rejectPendingPermissions(reqs: PermissionRequest[] | undefined): Permis
     }
   }
   return [];
+}
+
+function decodeBase64(value: string | null | undefined): Uint8Array {
+  if (!value) return new Uint8Array();
+  try {
+    if (typeof globalThis.atob === 'function') {
+      const decoded = globalThis.atob(value);
+      return Uint8Array.from(decoded, (char) => char.charCodeAt(0));
+    }
+    const nodeBuffer = (globalThis as typeof globalThis & {
+      Buffer?: { from(value: string, encoding: string): Uint8Array };
+    }).Buffer;
+    return nodeBuffer ? new Uint8Array(nodeBuffer.from(value, 'base64')) : new Uint8Array();
+  } catch {
+    // Invalid agent output must not break processing of later session updates.
+    return new Uint8Array();
+  }
+}
+
+function concatBytes(previous: Uint8Array | undefined, next: Uint8Array): Uint8Array {
+  if (!previous?.length) return next;
+  const result = new Uint8Array(previous.length + next.length);
+  result.set(previous);
+  result.set(next, previous.length);
+  return result;
 }
 
 // --- Message update helpers (avoid O(n) message scans during streaming) ---
@@ -271,23 +356,193 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
-  setIsStreaming: (sessionId, v) =>
+  replaceContent: (sessionId, messageId, role, content) =>
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
+      const existingIndex = data.messages.findIndex((m) => m.id === messageId);
+      const messages = [...data.messages];
+      if (content === undefined && existingIndex >= 0) return s;
+      if (existingIndex < 0) {
+        messages.push({
+          id: messageId,
+          role,
+          parts: content == null ? [] : [{ type: 'content', content }],
+          timestamp: Date.now(),
+        });
+      } else {
+        const message = data.messages[existingIndex];
+        const contentPart: Extract<Message['parts'][number], { type: 'content' }> | null = content == null ? null : { type: 'content', content };
+        const parts: Message['parts'] = message.parts.filter((part) => part.type !== 'content');
+        const firstContentIndex = message.parts.findIndex((part) => part.type === 'content');
+        if (contentPart) parts.splice(Math.min(firstContentIndex < 0 ? parts.length : firstContentIndex, parts.length), 0, contentPart);
+        messages[existingIndex] = { ...message, parts };
+      }
       const next = new Map(s.sessions);
-      next.set(sessionId, { ...data, isStreaming: v });
+      next.set(sessionId, { ...data, messages });
       return { sessions: next };
     }),
 
-  setStopReason: (sessionId, r) =>
+  replaceThought: (sessionId, messageId, content) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const idx = data.messages.findIndex((m) => m.id === messageId);
+      if (content === undefined && idx >= 0) return s;
+      const messages = [...data.messages];
+      if (idx < 0) {
+        messages.push({
+          id: messageId,
+          role: 'agent',
+          parts: content == null ? [] : [{ type: 'thought', thought: content }],
+          timestamp: Date.now(),
+        });
+      } else {
+        const message = messages[idx];
+        const thoughtPart: Extract<Message['parts'][number], { type: 'thought' }> | null = content == null ? null : { type: 'thought', thought: content };
+        const parts: Message['parts'] = message.parts.filter((part) => part.type !== 'thought');
+        const firstThoughtIndex = message.parts.findIndex((part) => part.type === 'thought');
+        if (thoughtPart) parts.splice(Math.min(firstThoughtIndex < 0 ? parts.length : firstThoughtIndex, parts.length), 0, thoughtPart);
+        messages[idx] = { ...message, parts };
+      }
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, messages });
+      return { sessions: next };
+    }),
+
+  setForegroundState: (sessionId, state, error) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const next = withForegroundActivity(s.sessions, sessionId, { state });
+      if (error !== undefined) next.set(sessionId, { ...next.get(sessionId)!, foregroundError: error });
+      return { sessions: next };
+    }),
+
+  setForegroundActivity: (sessionId, activity) =>
+    set((s) => {
+      if (!s.sessions.has(sessionId)) return s;
+      return { sessions: withForegroundActivity(s.sessions, sessionId, activity) };
+    }),
+
+  updateSubagent: (sessionId, subagent) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const subagents = new Map(data.subagents);
+      const previous = subagents.get(subagent.sessionId);
+      subagents.set(subagent.sessionId, { ...previous, ...subagent, _meta: mergeMetadata(previous?._meta, subagent._meta) });
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, subagents });
+      return { sessions: subagent.state === undefined ? next : withForegroundActivity(next, subagent.sessionId, subagent.state) };
+    }),
+
+  retainProtocolUpdate: (sessionId, event) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data || event.update.type !== 'unhandled') return s;
+      const protocolUpdates = new Map(data.protocolUpdates);
+      protocolUpdates.set(event.update.name, event);
+      // Extensions are not a second unbounded event log.
+      if (protocolUpdates.size > 64) protocolUpdates.delete(protocolUpdates.keys().next().value!);
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, protocolUpdates });
+      return { sessions: next };
+    }),
+
+  addSubmission: (sessionId, submission) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const submissions = new Map(data.submissions);
+      // Keep unresolved/recoverable submissions, but not an unbounded receipt log.
+      for (const [id, record] of submissions) {
+        if (record.state.status === 'completed' || record.state.status === 'accepted' && record.state.echoed) submissions.delete(id);
+      }
+      submissions.set(submission.id, submission);
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
+  settleSubmission: (sessionId, id, state) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      const previous = data?.submissions.get(id);
+      if (!data || !previous) return s;
+      if (previous.state.status === 'disconnected') {
+        if (state.status !== 'accepted') return s;
+        state = { status: 'disconnected', receipt: state.receipt };
+      } else if (state.status === 'accepted') {
+        const messageId = state.receipt.messageId;
+        state = { ...state, echoed: data.messages.some((message) => message.role === 'user' && message.protocolMessageId === messageId) };
+      }
+      const submissions = new Map(data.submissions);
+      submissions.set(id, { ...previous, state });
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
+  observeSubmissionEcho: (sessionId, messageId) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      let submissions: Map<string, PromptSubmission> | undefined;
+      for (const [id, record] of data.submissions) {
+        if (record.state.status === 'accepted' && record.state.receipt.messageId === messageId && !record.state.echoed) {
+          submissions ??= new Map(data.submissions);
+          submissions.set(id, { ...record, state: { ...record.state, echoed: true } });
+        }
+      }
+      if (!submissions) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
+  disconnectSubmissions: (sessionId, submissionIds) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      if (![...submissionIds].some((id) => data.submissions.has(id))) return s;
+      const submissions = new Map(data.submissions);
+      for (const [id, record] of submissions) {
+        if (!submissionIds.has(id)) continue;
+        if (record.state.status === 'pending' || record.state.status === 'accepted' && !record.state.echoed) {
+          submissions.set(id, { ...record, state: { status: 'disconnected', ...(record.state.status === 'accepted' ? { receipt: record.state.receipt } : {}) } });
+        }
+      }
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions, foregroundState: 'unconfirmed', foreground: { state: 'unconfirmed' }, isStreaming: false });
+      return { sessions: next };
+    }),
+
+  dismissSubmission: (sessionId, id) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      const submission = data?.submissions.get(id);
+      if (!data || !submission || submission.state.status === 'pending') return s;
+      const submissions = new Map(data.submissions);
+      submissions.delete(id);
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, submissions });
+      return { sessions: next };
+    }),
+
+  setIsStreaming: (sessionId, v) => sessionStore.getState().setForegroundState(sessionId, v ? 'running' : 'idle'),
+
+  setStopReason: (sessionId, r, messageId) =>
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data || data.messages.length === 0) return s;
       const next = new Map(s.sessions);
       const messages = [...data.messages];
-      const lastIdx = messages.length - 1;
-      messages[lastIdx] = { ...messages[lastIdx], stopReason: r };
+      const messageIndex = messageId
+        ? messages.findIndex((message) => message.id === messageId)
+        : messages.length - 1;
+      if (messageIndex < 0) return s;
+      messages[messageIndex] = { ...messages[messageIndex], stopReason: r };
       next.set(sessionId, { ...data, messages });
       return { sessions: next };
     }),
@@ -386,6 +641,26 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
+  appendToolCallContent: (sessionId, id, block) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const existing = data.pendingToolCalls.get(id);
+      if (!existing) return s;
+      const updated = { ...existing, content: [...(existing.content ?? []), block], expanded: existing.expanded };
+      const pendingToolCalls = new Map(data.pendingToolCalls);
+      pendingToolCalls.set(id, updated);
+      const messages = data.messages.map((m) => ({
+        ...m,
+        parts: m.parts.map((p) => p.type === 'tool_calls'
+          ? { ...p, toolCalls: p.toolCalls.map((t) => t.toolCallId === id ? updated : t) }
+          : p),
+      }));
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, pendingToolCalls, messages });
+      return { sessions: next };
+    }),
+
   addPermissionRequest: (sessionId, req) =>
     set((s) => {
       const data = s.sessions.get(sessionId);
@@ -438,6 +713,46 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       ];
       const next = new Map(s.sessions);
       next.set(sessionId, { ...data, plan: entries, messages });
+      return { sessions: next };
+    }),
+
+  upsertPlan: (sessionId, planId, entries, markdown, path) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const planMessageIndex = data.messages.findIndex((message) =>
+        message.parts.some((part) => part.type === 'plan' && part.planId === planId));
+      const planPart = { type: 'plan' as const, plan: entries, planId, markdown, path };
+      const messages = [...data.messages];
+      if (planMessageIndex >= 0) {
+        const message = messages[planMessageIndex];
+        messages[planMessageIndex] = {
+          ...message,
+          parts: message.parts.map((part) =>
+            part.type === 'plan' && part.planId === planId ? planPart : part),
+        };
+      } else {
+        messages.push({ id: generateId('plan'), role: 'agent', parts: [planPart], timestamp: Date.now() });
+      }
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, plan: entries, messages });
+      return { sessions: next };
+    }),
+
+  removePlan: (sessionId, planId) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const messages = data.messages.flatMap((message) => {
+        const parts = message.parts.filter((part) => !(part.type === 'plan' && part.planId === planId));
+        if (parts.length === message.parts.length) return [message];
+        return parts.length ? [{ ...message, parts }] : [];
+      });
+      const remainingPlans = messages.flatMap((message) => message.parts
+        .filter((part): part is Extract<Message['parts'][number], { type: 'plan' }> => part.type === 'plan')
+        .map((part) => part.plan));
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, messages, plan: remainingPlans.at(-1) ?? [] });
       return { sessions: next };
     }),
 
@@ -555,4 +870,39 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     });
     return head;
   },
+
+  updateTerminal: (sessionId, update) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const terminals = new Map(data.terminals);
+      const previous = terminals.get(update.terminalId);
+      const hasSnapshot = Object.prototype.hasOwnProperty.call(update, 'outputBase64');
+      terminals.set(update.terminalId, {
+        ...previous,
+        ...update,
+        outputChunks: hasSnapshot ? [] : previous?.outputChunks ?? [],
+        outputBytes: hasSnapshot ? decodeBase64(update.outputBase64) : previous?.outputBytes,
+        outputMeta: hasSnapshot ? update.outputMeta : previous?.outputMeta,
+      });
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, terminals });
+      return { sessions: next };
+    }),
+
+  appendTerminalOutput: (sessionId, terminalId, data) =>
+    set((s) => {
+      const session = s.sessions.get(sessionId);
+      if (!session) return s;
+      const terminals = new Map(session.terminals);
+      const previous = terminals.get(terminalId) ?? { terminalId, outputChunks: [] };
+      terminals.set(terminalId, {
+        ...previous,
+        outputChunks: [...(previous.outputChunks ?? []), data],
+        outputBytes: concatBytes(previous.outputBytes, decodeBase64(data)),
+      });
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...session, terminals });
+      return { sessions: next };
+    }),
 }));

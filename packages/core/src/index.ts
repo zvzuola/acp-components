@@ -1,9 +1,15 @@
 export { AcpClient } from './client/AcpClient';
-export type { SessionUpdateHandler, PermissionHandler, StdioTransportFactory } from './client/AcpClient';
+export type { SessionUpdateHandler, PermissionHandler, StdioTransportFactory, TerminalAuthFactory } from './client/AcpClient';
 export { HttpTransport, WebSocketTransport } from './transport';
-export type { AcpTransport, Stream, AnyMessage, StdioTransportOptions } from './transport';
+export type { AcpTransport, AcpWireStream, StdioTransportOptions } from './transport';
+export type { AcpProtocolPreference, AcpProtocolVersion, ProtocolAdapter } from './protocol';
+export type { ProtocolSessionNotification, SessionEventHandler } from './protocol/types';
+export type * from './types/domain';
+export type * from './types/host';
+export type { PromptResult, PromptSubmission, SubmissionState, ForegroundState } from './types';
 export { acpStore, findWorkspaceBySession } from './store/acpStore';
 export { sessionStore } from './store/sessionStore';
+export type { SessionData, SessionStoreState } from './store/sessionStore';
 export { fileTreeStore, findNodeByPath } from './store/fileTreeStore';
 export type { WorkspaceFileTreeState } from './store/fileTreeStore';
 export { fileViewerStore } from './store/fileViewerStore';
@@ -18,7 +24,7 @@ export type { Skill, SkillStoreState } from './store/skillStore';
 export { createAcpProvider } from './provider';
 export type { MultiAgentProviderOptions, MultiAgentProviderInstance } from './provider';
 export { isUserVisibleContent } from './utils/content';
-export { createSession, loadSession, selectSession, closeSession, deleteSession, forkSession, refreshSessions, loadMoreSessions, setSessionConfigOption, authenticate, authenticateWithEnv } from './actions/sessions';
+export { createSession, loadSession, selectSession, closeSession, deleteSession, forkSession, refreshSessions, loadMoreSessions, setSessionConfigOption, authenticate, logout, authenticateWithEnv } from './actions/sessions';
 export { sendPrompt, cancelPrompt, queuePrompt, dequeuePrompt } from './actions/prompt';
 export { respondToPermission, denyPermission } from './actions/permission';
 export { callExtMethod, sendExtNotification } from './actions/extensions';
@@ -44,11 +50,11 @@ export type {
   AcpClientConfig,
   TransportConfig,
   PermissionRequest,
+  AgentTerminalState,
   SessionMeta,
   AgentConfig,
   AgentConnection,
   WorkspaceState,
-  Implementation,
   FileTreeNode,
   DirectoryReadHandler,
   FileTreeWatchCallbacks,
@@ -59,5 +65,4 @@ export type {
   UpdaterState,
   UpdaterStatus,
 } from './types';
-export type { ContentBlock, SessionId, SessionInfo, StopReason, ToolCall, ToolCallUpdate, ToolCallContent, AgentCapabilities, SessionUpdate, ClientCapabilities, PlanEntry, AuthMethod, AvailableCommand, PromptResponse, UsageUpdate, SessionConfigOption, PromptCapabilities, SessionConfigSelectOptions, SessionConfigSelectGroup, AuthMethodEnvVar, ToolCallLocation, ToolKind } from './types';
 export { RequestError } from './types';

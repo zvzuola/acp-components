@@ -1,6 +1,6 @@
 # acp-components
 
-Production-ready React components and a framework-agnostic core for building [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) clients.
+Production-ready React components and a framework-agnostic core for building clients that support [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) v1 and v2.
 
 [![CI](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml/badge.svg)](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml)
 [![npm core](https://img.shields.io/npm/v/@acp-components/core?label=core)](https://www.npmjs.com/package/@acp-components/core)
@@ -28,6 +28,7 @@ Open `http://localhost:5173`. This starts both the WebSocket bridge and the Vite
 
 ## Features
 
+- **ACP v1 and v2** — Connect to agents using either protocol through a shared client and UI. Explicitly select `protocol: 'v1'` or `'v2'` per agent; versions can coexist, without automatic probing or fallback. ACP v2 remains experimental.
 - **Multi-Agent** — Connect to multiple ACP agents simultaneously, each with independent transport, capabilities, and session management. User-added agents are persisted to `storage('agents')` and restored on next launch; built-in (host-supplied) agents are never user-removable
 - **Multi-Workspace** — Organize sessions by working directory (cwd); switch between workspaces seamlessly. Workspace list is persisted to `storage('workspaces')` via the built-in `<PlatformWorkspacesAuto>` driver
 - **Multi-Session** — Run and view multiple sessions side-by-side in resizable split panes; each session has fully isolated state (messages, streaming, tool calls, permissions). Per-session chunk batching keeps concurrent streams independent
@@ -107,6 +108,7 @@ function App() {
             {
               id: 'main',
               name: 'Main Agent',
+              protocol: 'v1',
               transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
             },
           ]}
@@ -124,6 +126,23 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 
 `WorkbenchShell` owns the active-view state and the built-in nav (New Session, Skills). It defaults to the New Session view on first launch and flips back to the session view as soon as a session becomes active. Directory picking inside `SessionList` is driven by `usePlatform().dialogs?.openFilePicker()` — no `onBrowse` prop needed.
 
+### ACP Protocol Versions
+
+Every agent must explicitly set `protocol: 'v1'` or `protocol: 'v2'` to match the agent endpoint. Different agents can use different versions in the same workbench. The client does not detect or downgrade versions; a mismatch is reported as an initialization error.
+
+```tsx
+import type { AgentConfig } from '@acp-components/core';
+
+const agent: AgentConfig = {
+  id: 'v2-agent',
+  name: 'ACP v2 Agent',
+  protocol: 'v2',
+  transport: { type: 'websocket', url: 'ws://localhost:3100' },
+};
+```
+
+ACP v1 `prompt()` resolves when a turn completes. ACP v2 `prompt()` returns a message-insertion receipt; foreground activity is reported separately. ACP v2 is experimental, and optional features depend on the agent's advertised capabilities. See the [ACP compatibility guide](docs/ACP_COMPATIBILITY.md) for lifecycle details and support boundaries.
+
 ### Multi-Agent Example
 
 Connect to multiple agents in different modes simultaneously:
@@ -134,11 +153,13 @@ Connect to multiple agents in different modes simultaneously:
     {
       id: 'craft',
       name: 'Craft Agent',
+      protocol: 'v1',
       transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
     },
     {
       id: 'ask',
       name: 'Ask Agent',
+      protocol: 'v1',
       transport: { type: 'stdio', command: 'opencode', args: ['acp', '--mode', 'ask'] },
     },
   ]}
@@ -160,6 +181,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'desktop-agent',
   name: 'Desktop',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'opencode', args: ['acp'] },
 }
 
@@ -167,6 +189,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'http-agent',
   name: 'HTTP',
+  protocol: 'v1',
   transport: { type: 'http', url: 'http://localhost:8080/acp', headers: { 'Authorization': 'Bearer token' } },
 }
 
@@ -174,6 +197,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'ws-agent',
   name: 'WebSocket',
+  protocol: 'v1',
   transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
 }
 
@@ -181,6 +205,7 @@ Each agent in the `agents` array gets its own transport configuration:
 {
   id: 'custom-agent',
   name: 'Custom',
+  protocol: 'v1',
   transport: { type: 'custom', transport: myCustomTransport },
 }
 ```
@@ -321,7 +346,8 @@ Capability is expressed by slice / method presence — callers guard with `?.`:
 |-------|---------|----------|
 | `storage` | `storage(name?)` → async KV store (`workspaces`, `agents`, i18n all depend on it) | ✅ always |
 | `fs` | `readDirectory`, `readFileContent`, `writeFileContent?`, `watchFileTree?` | optional |
-| `dialogs` | `openLink`, `openFilePicker`, `notify` | optional |
+| `terminal` | `create(options, context)` returning an output/wait/kill/release handle for ACP v1 | optional |
+| `dialogs` | `openLink`, `openFilePicker`, `notify`, `elicitForm?`, `elicitUrl?`, `completeElicitation?` | optional |
 | `clipboard` | `writeText`, `readText?` | optional |
 | `openExternalEditor` | `(path, line?) => void` — delegates file opening to the host, bypassing the built-in `FileViewer` | optional |
 | `updater` | `state()`, `check()`, `install()` | optional |
@@ -344,7 +370,7 @@ import { acpStore, sessionStore, fileTreeStore, fileViewerStore, skillStore, cre
 const provider = createAcpProvider(
   {
     agents: [
-      { id: 'main', name: 'Main', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
+      { id: 'main', name: 'Main', protocol: 'v1', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
     ],
   },
   stdioFactory,
@@ -369,7 +395,7 @@ const client = provider.getClient('main');
 await sendPrompt(client!, sessionId, blocks);
 
 // 5. Add/remove agents dynamically
-await provider.addAgent({ id: 'analyze', name: 'Analyze', transport: { type: 'websocket', url: 'ws://...' } });
+await provider.addAgent({ id: 'analyze', name: 'Analyze', protocol: 'v1', transport: { type: 'websocket', url: 'ws://...' } });
 await provider.removeAgent('analyze');
 
 // 6. Teardown
@@ -466,6 +492,7 @@ class MyCustomTransport implements AcpTransport {
 <AcpProvider agents={[{
   id: 'custom',
   name: 'Custom Agent',
+  protocol: 'v1',
   transport: { type: 'custom', transport: new MyCustomTransport() },
 }]}>
 ```
@@ -478,7 +505,9 @@ Implement the `Platform` interface and inject it via `<PlatformProvider platform
 
 ### Dynamic Agent Management
 
-Agents can be added or removed at runtime. The `addAgent` / `removeAgent` exposed via `useAcpContext()` are persistence-wrapped — they persist user-added agents to `storage('agents')` and restore them on next launch. Built-in agents (from the `agents` prop) are host-supplied and cannot be removed:
+Use `addAgent` and `removeAgent` from `useAcpContext()` to manage user-added agents at runtime. The provider saves their connection settings in `storage('agents')` and restores them on the next launch. The `agents` prop supplies built-in agents, which users cannot remove.
+
+Persistence saves only `id`, `name`, `protocol`, `transport`, and `clientInfo` for agents using built-in transports. Host services belong to `Platform`, not `AgentConfig`: ACP v1 file operations use `platform.fs`, v1 terminals use `platform.terminal`, and form/URL interactions use optional `platform.dialogs` methods. The React layer exposes only these ACP services to core; handlers and capability declarations are derived automatically for both built-in and restored agents. See the [ACP compatibility guide](docs/ACP_COMPATIBILITY.md).
 
 ```tsx
 const { addAgent, removeAgent } = useAcpContext();
@@ -487,6 +516,7 @@ const { addAgent, removeAgent } = useAcpContext();
 await addAgent({
   id: 'new-agent',
   name: 'New Agent',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'my-agent', args: ['acp'] },
 });
 
@@ -537,7 +567,7 @@ Inject your own nav items + main-area views into `WorkbenchShell`, and your own 
 
 | Layer | Technology |
 |-------|-----------|
-| Protocol | `@agentclientprotocol/sdk` (ACP TypeScript SDK) |
+| Protocol | `@agentclientprotocol/sdk` ([ACP v1/v2 compatibility and host integration](docs/ACP_COMPATIBILITY.md)) |
 | State Management | Zustand v5 (vanilla store, no React dependency) |
 | UI Framework | React 18 / 19 |
 | Code Editor | Monaco (optional peer dep, used by `FileViewer`) |

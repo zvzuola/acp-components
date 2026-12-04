@@ -1,12 +1,10 @@
 import { AcpClient } from './client/AcpClient';
-import type { StdioTransportFactory } from './client/AcpClient';
+import type { StdioTransportFactory, TerminalAuthFactory } from './client/AcpClient';
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
-import type { ToolCallState } from './types';
-import type { AgentConfig } from './types';
-import type { RequestPermissionResponse, ClientCapabilities, ContentBlock } from '@agentclientprotocol/sdk';
-import type { PermissionRequest } from './types';
+import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, ToolCallState, ToolCallUpdate } from './types';
+import { mergeMetadata } from './protocol/metadata';
 
 function generateMsgId(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -30,6 +28,19 @@ const BATCH_WINDOW_MS = 16; // ~1 frame at 60 fps — imperceptible delay, align
 /** Check whether a ContentBlock is a plain text block (suitable for batching). */
 function isTextBlock(block: ContentBlock): block is ContentBlock & { type: 'text'; text: string } {
   return block.type === 'text' && !('annotations' in block && block.annotations != null);
+}
+
+function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
+  const { title, kind, status, content, locations, canCancel, ...rest } = update;
+  return {
+    ...rest,
+    ...(title !== undefined && { title: title ?? '' }),
+    ...(kind !== undefined && { kind: kind ?? 'other' }),
+    ...(status !== undefined && { status: status ?? 'pending' }),
+    ...(content !== undefined && { content: content ?? [] }),
+    ...(locations !== undefined && { locations: locations ?? [] }),
+    ...(canCancel !== undefined && { canCancel: canCancel ?? false }),
+  };
 }
 
 export interface MultiAgentProviderOptions {
@@ -74,6 +85,7 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
   }
   /** 仅持有「有待 flush 文本」的 session，flush 后即移除，避免长期驻留泄漏。 */
   const batchers = new Map<string, SessionBatcher>();
+  const activeForeground = new Map<string, number>();
 
   function makeBatchKey(messageId: string, role: string, batchType: 'content' | 'thought'): string {
     return `${messageId}:${role}:${batchType}`;
@@ -176,126 +188,150 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     if (Object.keys(cache).length === 0) lastMsgIdBySession.delete(sessionId);
   }
 
-  const unsubSession = client.onSessionUpdate((notification) => {
-    const { sessionId, update } = notification;
+  function trackForeground(sessionId: string, activity: ForegroundActivity | null): void {
+    flushSessionBatcher(sessionId);
     const store = sessionStore.getState();
-    store.ensureSession(sessionId);
+    const { state, stopReason } = activity ?? { state: 'unconfirmed' };
+    if ((state === 'running' || state === 'requires_action') && !activeForeground.has(sessionId)) {
+      activeForeground.set(sessionId, store.sessions.get(sessionId)?.messages.length ?? 0);
+    }
+    if (state === 'idle' || activity === null) {
+      const start = activeForeground.get(sessionId);
+      activeForeground.delete(sessionId);
+      if (state === 'idle' && start !== undefined && stopReason && stopReason !== 'end_turn') {
+        const id = store.sessions.get(sessionId)?.messages.slice(start)
+          .reverse().find((message) => message.role === 'agent')?.id;
+        if (id) store.setStopReason(sessionId, stopReason, id);
+      }
+    }
+  }
 
-    switch (update.sessionUpdate) {
-      case 'agent_message_chunk':
-        // agent 消息打断 user/thought 的连续性
-        clearMsgIdCache(sessionId, 'user', 'thought');
-        if ('content' in update && update.content) {
-          const msgId = resolveMsgId(sessionId, 'agent', (update as { messageId?: string }).messageId);
+  const unsubSession = client.onSessionEvent(({ sessionId, update, raw }) => {
+    const store = sessionStore.getState();
+    if (update.type === 'unhandled') {
+      store.ensureSession(sessionId);
+      store.retainProtocolUpdate(sessionId, { sessionId, update, raw });
+      return;
+    }
+    store.ensureSession(sessionId);
+    const snapshot = sessionStore.getState().sessions.get(sessionId)!;
+    switch (update.type) {
+      case 'message':
+      case 'message_chunk': {
+        const { entity, messageId } = update;
+        const role = entity === 'user' ? 'user' : 'agent';
+        const thought = entity === 'thought';
+        if (update.type === 'message_chunk' && !update.replaceable) {
+          clearMsgIdCache(sessionId, ...['user', 'agent', 'thought'].filter((key) => key !== entity));
+          const id = resolveMsgId(sessionId, entity, messageId);
           if (isTextBlock(update.content)) {
-            enqueueTextChunk(sessionId, msgId, 'agent', 'content', update.content.text);
-          } else {
-            // Non-text block (e.g. tool_use, tool_result) — flush batched text first
-            flushSessionBatcher(sessionId);
-            store.appendContent(sessionId, msgId, 'agent', update.content);
-          }
-        }
-        break;
-      case 'user_message_chunk':
-        // user 消息打断 agent/thought 的连续性
-        clearMsgIdCache(sessionId, 'agent', 'thought');
-        if ('content' in update && update.content) {
-          const msgId = resolveMsgId(sessionId, 'user', (update as { messageId?: string }).messageId);
-          if (isTextBlock(update.content)) {
-            enqueueTextChunk(sessionId, msgId, 'user', 'content', update.content.text);
+            enqueueTextChunk(sessionId, id, role, thought ? 'thought' : 'content', update.content.text);
           } else {
             flushSessionBatcher(sessionId);
-            store.appendContent(sessionId, msgId, 'user', update.content);
+            if (thought) store.appendThought(sessionId, id, role, update.content);
+            else store.appendContent(sessionId, id, role, update.content);
           }
+          break;
         }
-        break;
-      case 'agent_thought_chunk':
-        // thought 消息打断 user/agent 的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent');
-        if ('content' in update && update.content) {
-          const msgId = resolveMsgId(sessionId, 'thought', (update as { messageId?: string }).messageId);
-          if (isTextBlock(update.content)) {
-            enqueueTextChunk(sessionId, msgId, 'agent', 'thought', update.content.text);
-          } else {
-            flushSessionBatcher(sessionId);
-            store.appendThought(sessionId, msgId, 'agent', update.content);
-          }
+        flushSessionBatcher(sessionId);
+        const id = JSON.stringify([entity, messageId]);
+        if (update.type === 'message') {
+          if (thought) store.replaceThought(sessionId, id, update.content);
+          else store.replaceContent(sessionId, id, role, update.content);
+        } else if (thought) store.appendThought(sessionId, id, role, update.content);
+        else store.appendContent(sessionId, id, role, update.content);
+        const previous = snapshot.messages.find((message) => message.id === id);
+        if (!previous || update.type === 'message' && update._meta !== undefined) {
+          store.updateMessage(sessionId, id, {
+            protocolMessageId: messageId,
+            ...(update.type === 'message' && { _meta: mergeMetadata(previous?._meta, update._meta) }),
+          });
         }
-        break;
-      case 'tool_call':
-        // Flush any batched text chunks before processing tool call (ordering)
-        flushSessionBatcher(sessionId);
-        // 打断所有角色的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
-        store.upsertToolCall(sessionId, {
-          toolCallId: update.toolCallId,
-          title: update.title,
-          content: update.content || [],
-          locations: update.locations,
-          status: update.status,
-          kind: update.kind,
-          rawInput: update.rawInput,
-          rawOutput: update.rawOutput,
-        });
-        break;
-      case 'tool_call_update':
-        // Flush any batched text chunks before processing tool call update (ordering)
-        flushSessionBatcher(sessionId);
-        // 打断所有角色的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
-        {
-          const updateData: Record<string, unknown> = {};
-          if (update.content !== undefined) updateData['content'] = update.content;
-          if (update.status !== undefined) updateData['status'] = update.status;
-          if (update.rawOutput !== undefined) updateData['rawOutput'] = update.rawOutput;
-          if (update.title) updateData['title'] = update.title;
-          if (update.locations !== undefined) updateData['locations'] = update.locations;
-          if (update.kind !== undefined) updateData['kind'] = update.kind;
-          if (update.rawInput !== undefined) updateData['rawInput'] = update.rawInput;
-          store.updateToolCall(sessionId, update.toolCallId, updateData as Partial<ToolCallState>);
-        }
-        break;
-      case 'plan':
-        // Flush any batched text chunks before processing plan (ordering)
-        flushSessionBatcher(sessionId);
-        // 打断所有角色的连续性
-        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
-        store.setPlan(sessionId, update.entries);
-        break;
-      case 'session_info_update': {
-        const patch: Record<string, string | undefined> = {};
-        if ('title' in update) patch.title = update.title ?? undefined;
-        if ('updatedAt' in update) patch.updatedAt = update.updatedAt ?? undefined;
-        acpStore.getState().updateSession(sessionId, patch);
+        if (entity === 'user' && messageId !== undefined) store.observeSubmissionEcho(sessionId, messageId);
         break;
       }
-      case 'usage_update':
-        store.setUsage(sessionId, update);
+      case 'foreground': {
+        const { activity } = update;
+        trackForeground(sessionId, activity);
+        store.setForegroundActivity(sessionId, activity);
         break;
-      case 'config_option_update':
-        store.setConfigOptions(sessionId, update.configOptions);
+      }
+      case 'tool_call': {
+        flushSessionBatcher(sessionId);
+        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
+        const { toolCallId } = update.toolCall;
+        const existing = snapshot.pendingToolCalls.get(toolCallId);
+        const patch = toolCallPatch(update.toolCall);
+        if (update.patchMetadata && patch._meta !== undefined) patch._meta = mergeMetadata(existing?._meta, patch._meta);
+        if (existing) store.updateToolCall(sessionId, toolCallId, patch);
+        else if (update.create) store.upsertToolCall(sessionId, { title: 'Tool call', kind: 'other', status: 'pending', content: [], ...patch, toolCallId });
         break;
-      case 'available_commands_update':
-        store.setAvailableCommands(sessionId, update.availableCommands);
+      }
+      case 'tool_content':
+        flushSessionBatcher(sessionId);
+        if (!snapshot.pendingToolCalls.has(update.toolCallId)) {
+          store.upsertToolCall(sessionId, { toolCallId: update.toolCallId, title: 'Tool call', kind: 'other', status: 'in_progress', content: [] });
+        }
+        store.appendToolCallContent(sessionId, update.toolCallId, update.content);
+        break;
+      case 'plan':
+        flushSessionBatcher(sessionId);
+        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
+        if (update.planId !== undefined) store.upsertPlan(sessionId, update.planId, update.entries, update.markdown, update.path);
+        else store.setPlan(sessionId, update.entries);
+        break;
+      case 'plan_removed': store.removePlan(sessionId, update.planId); break;
+      case 'terminal': {
+        const previous = snapshot.terminals.get(update.terminal.terminalId);
+        store.updateTerminal(sessionId, { ...update.terminal, _meta: mergeMetadata(previous?._meta, update.terminal._meta) });
+        break;
+      }
+      case 'terminal_output': store.appendTerminalOutput(sessionId, update.terminalId, update.data); break;
+      case 'config': store.setConfigOptions(sessionId, update.options); break;
+      case 'commands': store.setAvailableCommands(sessionId, update.commands); break;
+      case 'usage':
+        store.setUsage(sessionId, update.patch ? {
+          ...update.usage,
+          cost: update.usage.cost === undefined ? snapshot.usage?.cost : update.usage.cost,
+          _meta: mergeMetadata(snapshot.usage?._meta, update.usage._meta),
+        } : update.usage);
+        break;
+      case 'session_info':
+        acpStore.getState().updateSession(sessionId, {
+          ...('title' in update && { title: update.title ?? undefined }),
+          ...('updatedAt' in update && { updatedAt: update.updatedAt ?? undefined }),
+        });
+        break;
+      case 'notice':
+        flushSessionBatcher(sessionId);
+        store.addMessage(sessionId, { id: generateMsgId(), role: 'agent', timestamp: Date.now(),
+          parts: [{ type: 'notice', title: update.title, description: update.description, severity: update.severity }] });
+        break;
+      case 'subagent':
+        if (update.subagent.state !== undefined) trackForeground(update.subagent.sessionId, update.subagent.state);
+        store.updateSubagent(sessionId, update.subagent);
         break;
     }
   });
 
+  const unsubClose = client.onClose(() => {
+    const store = sessionStore.getState();
+    for (const sessionId of activeForeground.keys()) store.setForegroundState(sessionId, 'unconfirmed');
+    activeForeground.clear();
+  });
+
   return () => {
+    unsubClose();
     unsubSession();
     destroyAllBatchers();
   };
 }
 
-function buildCapabilities(
-  clientCapabilities: ClientCapabilities | undefined,
-): ClientCapabilities | undefined {
-  return clientCapabilities;
-}
-
 export function createAcpProvider(
   options: MultiAgentProviderOptions,
   stdioFactory: StdioTransportFactory | null = null,
+  terminalAuthFactory: TerminalAuthFactory | null = null,
+  host: AcpHost = {},
 ): MultiAgentProviderInstance {
   const { agents = [] } = options;
   const scopedClientRegistry = new Map<string, AcpClient>();
@@ -308,29 +344,43 @@ export function createAcpProvider(
     // without scanning every session in the store.
     const pendingPermissionSessions = new Set<string>();
 
-    client.setPermissionHandler((req) => {
+    client.setPermissionHandler((req, signal) => {
       const sessStore = sessionStore.getState();
-      return new Promise<RequestPermissionResponse>((resolve) => {
+      return new Promise<PermissionResponse>((resolve) => {
         let settled = false;
+        const dismiss = () => {
+          permissionReq.reject();
+          sessionStore.getState().removePermissionRequest(req.sessionId, permissionReq.id);
+        };
+        const cleanup = () => {
+          signal?.removeEventListener('abort', dismiss);
+        };
         const permissionReq: PermissionRequest = {
           id: `perm_${++permissionIdCounter}`,
           sessionId: req.sessionId,
           toolCall: req.toolCall,
+          title: req.title,
+          description: req.description,
+          subject: req.subject,
           options: req.options,
           resolve: (optionId: string) => {
             if (settled) return;
             settled = true;
+            cleanup();
             resolve({ outcome: { outcome: 'selected', optionId } });
           },
           reject: () => {
             if (settled) return;
             settled = true;
+            cleanup();
             resolve({ outcome: { outcome: 'cancelled' } });
           },
         };
         sessStore.ensureSession(req.sessionId);
         sessStore.addPermissionRequest(req.sessionId, permissionReq);
         pendingPermissionSessions.add(req.sessionId);
+        signal?.addEventListener('abort', dismiss, { once: true });
+        if (signal?.aborted) dismiss();
       });
     });
 
@@ -352,12 +402,15 @@ export function createAcpProvider(
   }
 
   async function connectAgent(config: AgentConfig): Promise<void> {
-    const client = new AcpClient();
+    const client = new AcpClient(host, config.id);
 
     // Inject the host stdio transport factory before connecting so `{ type:
     // 'stdio' }` configs resolve against the host's spawn capability. A null
     // factory (web host) leaves stdio configs to fail fast in createTransport.
     client.setStdioTransportFactory(stdioFactory);
+    // Keep provider tests and embedders that wrap AcpClient compatible with
+    // older client facades while the optional host capability is adopted.
+    client.setTerminalAuthFactory?.(terminalAuthFactory);
 
     // Register client immediately so getClient works during connection
     scopedClientRegistry.set(config.id, client);
@@ -380,15 +433,16 @@ export function createAcpProvider(
     });
 
     // Connect and initialize
-    await client.connect(config.transport);
-    const mergedCaps = buildCapabilities(config.clientCapabilities);
-    const initRes = await client.initialize(config.clientInfo, mergedCaps);
+    await client.connect(config.transport, config.protocol);
+    const initRes = await client.initialize(config.clientInfo);
 
     acpStore.getState().updateAgent(config.id, {
       agentInfo: client.agentInfo,
       capabilities: client.capabilities,
       status: 'connected',
       authMethods: initRes.authMethods ?? [],
+      protocolVersion: client.protocolVersion ?? undefined,
+      hasSession: client.hasSession,
     });
 
     console.log(`Agent ${config.id} connected successfully.`);
@@ -407,7 +461,7 @@ export function createAcpProvider(
   function refreshWorkspaceSessions(cwd: string): void {
     const ws = acpStore.getState().workspaces.get(cwd);
     for (const [agentId, client] of scopedClientRegistry) {
-      if (!client.capabilities?.sessionCapabilities?.list) continue;
+      if (!client.hasSession && !client.capabilities?.sessionCapabilities?.list) continue;
       // Skip if this workspace already has sessions for this agent
       if (ws) {
         let hasSessions = false;
@@ -421,7 +475,7 @@ export function createAcpProvider(
       }
       client.listSessions(undefined, cwd).then((res) => {
         acpStore.getState().setSessions(res.sessions, agentId, cwd);
-        if (res.nextCursor) {
+        if (res.nextCursor != null) {
           acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
         }
       }).catch(() => { });
@@ -496,11 +550,11 @@ export function createAcpProvider(
     // iterates all agents, but its "skip if this agent already has sessions
     // in this workspace" guard makes it a no-op for the already-loaded ones).
     const client = scopedClientRegistry.get(config.id);
-    if (client?.capabilities?.sessionCapabilities?.list) {
+    if (client?.hasSession || client?.capabilities?.sessionCapabilities?.list) {
       for (const cwd of knownCwds) {
         client.listSessions(undefined, cwd).then((res) => {
           acpStore.getState().setSessions(res.sessions, config.id, cwd);
-          if (res.nextCursor) {
+          if (res.nextCursor != null) {
             acpStore.getState().appendSessions([], config.id, cwd, res.nextCursor);
           }
         }).catch((err) => {
@@ -538,9 +592,9 @@ export function createAcpProvider(
     },
     destroy() {
       unsubWorkspace();
+      for (const [, client] of scopedClientRegistry) client.disconnect();
       for (const [, cleanup] of scopedCleanupFns) cleanup();
       scopedCleanupFns.clear();
-      for (const [, client] of scopedClientRegistry) client.disconnect();
       scopedClientRegistry.clear();
       listeners.clear();
       // handlers 自动随闭包释放，无需手动清空

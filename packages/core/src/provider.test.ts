@@ -24,7 +24,7 @@ export interface CapturedClient {
   setPermissionHandler: ReturnType<typeof vi.fn>;
   setStdioTransportFactory: ReturnType<typeof vi.fn>;
   /** The permission handler the provider installed (drives fake requests). */
-  permissionHandler: ((req: any) => Promise<any>) | null;
+  permissionHandler: ((req: any, signal?: AbortSignal) => Promise<any>) | null;
   agentInfo: any;
   capabilities: any;
 }
@@ -61,6 +61,15 @@ vi.mock('./client/AcpClient', () => {
     onSessionUpdate(handler: SessionUpdateHandler) {
       this.onSessionUpdateHandlers.add(handler);
       return () => this.onSessionUpdateHandlers.delete(handler);
+    }
+    onSessionEvent(handler: (event: any) => void) {
+      const translate = (notification: any) => handler({
+        sessionId: notification.sessionId,
+        update: notification.protocolVersion === 2 ? normalizeV2Update(notification.update) : normalizeV1Update(notification.update),
+        raw: { protocolVersion: notification.protocolVersion ?? 1, value: notification },
+      });
+      this.onSessionUpdateHandlers.add(translate);
+      return () => this.onSessionUpdateHandlers.delete(translate);
     }
     onStatusChange(handler: StatusHandler) {
       this.onStatusChangeHandlers.add(handler);
@@ -100,6 +109,8 @@ import { createAcpProvider } from './provider';
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
+import { normalizeUpdate as normalizeV1Update } from './protocol/v1/normalize';
+import { normalizeUpdate as normalizeV2Update } from './protocol/v2/normalize';
 
 // ---------------------------------------------------------------------------
 // Helpers — ACP notification shape: { sessionId, update: { sessionUpdate, ... } }
@@ -176,7 +187,7 @@ function resetStores(): void {
 /** Build a provider with one agent and flush microtasks/timers until ready. */
 async function makeProvider(): Promise<{ provider: ReturnType<typeof createAcpProvider>; client: CapturedClient }> {
   const provider = createAcpProvider({
-    agents: [{ id: 'a1', name: 'A1', transport: { type: 'http', url: 'http://x' } }],
+    agents: [{ id: 'a1', name: 'A1', protocol: 'v1', transport: { type: 'http', url: 'http://x' } }],
   });
   // Let Promise.allSettled + connectAgent + initialize resolve.
   await vi.runAllTimersAsync();
@@ -202,7 +213,161 @@ afterEach(() => {
 // Provider wiring (smoke)
 // ---------------------------------------------------------------------------
 
+describe('ACP v2 session updates', () => {
+  it('updates the parent association when a child reports idle without a parent mirror', async () => {
+    const { provider, client } = await makeProvider();
+    const notify = (sessionId: string, update: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId, protocolVersion: 2, update });
+    };
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Worker', state: { state: 'running' } });
+    const failure = { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Child failed', data: { retryable: true } },
+      usage: { totalTokens: 3, inputTokens: 2, outputTokens: 1 }, _meta: { source: 'child' } };
+    notify('child', { sessionUpdate: 'state_update', ...failure });
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual(failure);
+    expect(sessionStore.getState().sessions.get('child')).toMatchObject({ foreground: failure, isStreaming: false, foregroundState: 'idle' });
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', state: failure });
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual(failure);
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual(failure);
+    notify('child', { sessionUpdate: 'state_update', state: 'running' });
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual({ state: 'running', _meta: undefined, background: undefined });
+    provider.destroy();
+  });
+
+  it('marks mirrored child activity as unconfirmed when the client closes', async () => {
+    const { provider, client } = await makeProvider();
+    for (const handler of client.onSessionUpdateHandlers) {
+      handler({ sessionId: SID, protocolVersion: 2, update: {
+        sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'running' },
+      } });
+    }
+    expect(sessionStore.getState().sessions.get('child')?.foregroundState).toBe('running');
+    fireClose(client);
+    expect(sessionStore.getState().sessions.get('child')?.foregroundState).toBe('unconfirmed');
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual({ state: 'unconfirmed' });
+    provider.destroy();
+  });
+
+  it('applies mirrored child outcomes once and keeps unrelated clients unchanged on close', async () => {
+    const { provider, client } = await makeProvider();
+    const notify = (sessionId: string, update: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId, protocolVersion: 2, update });
+    };
+    sessionStore.getState().ensureSession('unrelated');
+    sessionStore.getState().setForegroundState('unrelated', 'running');
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'running' } });
+    notify('child', { sessionUpdate: 'agent_message', messageId: 'answer', content: [textBlock('Partial')] });
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'idle', stopReason: 'max_tokens' } });
+    expect(sessionStore.getState().sessions.get('child')?.messages[0].stopReason).toBe('max_tokens');
+    notify('child', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' });
+    expect(sessionStore.getState().sessions.get('child')?.messages[0].stopReason).toBe('max_tokens');
+    fireClose(client);
+    expect(sessionStore.getState().sessions.get('child')?.foregroundState).toBe('idle');
+    expect(sessionStore.getState().sessions.get('unrelated')?.foregroundState).toBe('running');
+    provider.destroy();
+  });
+  it('stores background work, subagents, terminal capabilities and full errors in the domain model', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    update({ sessionUpdate: 'state_update', state: 'running', background: [{ type: 'terminal', terminalId: 't' }] });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc', status: 'paused', capabilities: { cancel: {} } });
+    update({ sessionUpdate: 'terminal_update', terminalId: 't', size: { cols: 80, rows: 24 }, capabilities: { cancel: {} } });
+    update({ sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Worker', capabilities: { cancel: {} }, state: { state: 'running' } });
+    update({ sessionUpdate: '_custom_progress', progress: 3 });
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', background: [],
+      error: { code: -32603, message: 'failure', data: { retryable: true } }, usage: { totalTokens: 4, inputTokens: 3, outputTokens: 1 } });
+    const data = sessionStore.getState().sessions.get(SID)!;
+    expect(data.foreground).toMatchObject({ background: [], error: { code: -32603, data: { retryable: true } }, usage: { totalTokens: 4 } });
+    expect(data.pendingToolCalls.get('tc')).toMatchObject({ status: 'paused', canCancel: true });
+    expect(data.terminals.get('t')).toMatchObject({ size: { cols: 80, rows: 24 }, canCancel: true });
+    expect(data.subagents.get('child')).toMatchObject({ title: 'Worker', canCancel: true, state: { state: 'running' } });
+    expect(data.protocolUpdates.get('_custom_progress')?.raw).toMatchObject({ protocolVersion: 2, value: { update: { progress: 3 } } });
+    provider.destroy();
+  });
+  it('correlates only user echoes and reports idle independently of pending submissions', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 's', content: [], state: { status: 'pending' } });
+    store.settleSubmission(SID, 's', { status: 'accepted', receipt: { messageId: 'm1' }, echoed: false });
+    update({ sessionUpdate: 'agent_thought', messageId: 'm1', content: [textBlock('Thinking')] });
+    expect(sessionStore.getState().sessions.get(SID)?.submissions.get('s')?.state).toMatchObject({ echoed: false });
+    update({ sessionUpdate: 'user_message_chunk', messageId: 'm1', content: textBlock('Actual user message') });
+    expect(sessionStore.getState().sessions.get(SID)?.submissions.get('s')?.state).toMatchObject({ echoed: true });
+    store.addSubmission(SID, { id: 's2', content: [], state: { status: 'pending' } });
+    update({ sessionUpdate: 'state_update', state: 'running' });
+    update({ sessionUpdate: 'state_update', state: 'requires_action' });
+    expect(sessionStore.getState().sessions.get(SID)?.isStreaming).toBe(true);
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Model unavailable' } });
+    const data = sessionStore.getState().sessions.get(SID)!;
+    expect(data.isStreaming).toBe(false);
+    expect(data.submissions.get('s2')?.state).toEqual({ status: 'pending' });
+    expect(data.foregroundError).toBe('Model unavailable');
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Repeated snapshot' } });
+    expect(sessionStore.getState().sessions.get(SID)?.foregroundError).toBe('Repeated snapshot');
+    provider.destroy();
+  });
+  it('keeps same-ID messages and thoughts separate and patches metadata by key', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    update({ sessionUpdate: 'agent_thought_chunk', messageId: 'shared', content: textBlock('Thinking') });
+    update({ sessionUpdate: 'agent_message', messageId: 'shared', content: [textBlock('Answer')], _meta: { keep: true, remove: 1 } });
+    update({ sessionUpdate: 'user_message', messageId: 'shared', content: [textBlock('Question')] });
+    update({ sessionUpdate: 'agent_message', messageId: 'shared', _meta: { remove: null, added: true } });
+    expect(new Set(getMessages().map((message) => message.id)).size).toBe(3);
+    expect(getMessages()).toMatchObject([
+      { role: 'agent', protocolMessageId: 'shared', parts: [{ type: 'thought' }] },
+      { role: 'agent', protocolMessageId: 'shared', _meta: { keep: true, added: true }, parts: [{ type: 'content' }] },
+      { role: 'user', protocolMessageId: 'shared' },
+    ]);
+    expect(getMessages()[1]._meta).not.toHaveProperty('remove');
+    provider.destroy();
+  });
+
+  it('replaces and removes Markdown plans without removing other timeline entries', async () => {
+    const { provider, client } = await makeProvider();
+    const update = (value: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId: SID, protocolVersion: 2, update: value });
+    };
+    update({ sessionUpdate: 'agent_message', messageId: 'empty' });
+    update({ sessionUpdate: 'plan_update', plan: { type: 'markdown', planId: 'plan', content: '# First' } });
+    const planMessage = getMessages()[1].id;
+    update({ sessionUpdate: 'plan_update', plan: { type: 'markdown', planId: 'plan', content: '# Second' } });
+    expect(getMessages()[1]).toMatchObject({ id: planMessage, parts: [{ type: 'plan', markdown: '# Second' }] });
+    update({ sessionUpdate: 'plan_removed', planId: 'plan' });
+    expect(getMessages()).toMatchObject([{ protocolMessageId: 'empty' }]);
+    provider.destroy();
+  });
+
+  it('dismisses only the permission cancelled by the agent', async () => {
+    const { provider, client } = await makeProvider();
+    const abort = new AbortController();
+    const request = { sessionId: SID, toolCall: { toolCallId: 'tc' }, options: [] };
+    const cancelled = client.permissionHandler!(request, abort.signal);
+    const remaining = client.permissionHandler!(request);
+    abort.abort();
+    await expect(cancelled).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(sessionStore.getState().sessions.get(SID)?.pendingPermissions).toHaveLength(1);
+    fireClose(client);
+    await expect(remaining).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    provider.destroy();
+  });
+});
+
 describe('createAcpProvider — wiring', () => {
+  it('passes the explicit protocol preference into the client connection', async () => {
+    const provider = createAcpProvider({ agents: [{ id: 'v2', name: 'V2', protocol: 'v2',
+      transport: { type: 'http', url: 'http://x' } }] });
+    await vi.runAllTimersAsync();
+    expect(captured[0].connect).toHaveBeenCalledWith({ type: 'http', url: 'http://x' }, 'v2');
+    provider.destroy();
+  });
   it('registers the agent in the store and flips ready after init', async () => {
     const { provider } = await makeProvider();
     expect(acpStore.getState().agents.has('a1')).toBe(true);
@@ -220,7 +385,7 @@ describe('createAcpProvider — wiring', () => {
   it('subscribe fires when ready flips', async () => {
     const fn = vi.fn();
     const provider = createAcpProvider({
-      agents: [{ id: 'a1', name: 'A1', transport: { type: 'http', url: 'http://x' } }],
+      agents: [{ id: 'a1', name: 'A1', protocol: 'v1', transport: { type: 'http', url: 'http://x' } }],
     });
     const unsub = provider.subscribe(fn);
     await vi.runAllTimersAsync();
@@ -236,6 +401,14 @@ describe('createAcpProvider — wiring', () => {
 // ---------------------------------------------------------------------------
 
 describe('createAcpProvider — chunk batching', () => {
+  it('does not merge consecutive v1 messages with distinct agent IDs', async () => {
+    const { provider, client } = await makeProvider();
+    emit(client, { sessionUpdate: 'agent_message_chunk', messageId: 'first', content: textBlock('One') });
+    emit(client, { sessionUpdate: 'agent_message_chunk', messageId: 'second', content: textBlock('Two') });
+    await vi.runAllTimersAsync();
+    expect(getMessages().map((message) => message.id)).toEqual(['first', 'second']);
+    provider.destroy();
+  });
   it('buffers consecutive text chunks and flushes them as one merged message after the window', async () => {
     const { provider, client } = await makeProvider();
 
@@ -542,8 +715,8 @@ describe('createAcpProvider — removeAgent cleans up skillStore', () => {
   it('leaves other agents’ skill catalogs intact', async () => {
     const provider = createAcpProvider({
       agents: [
-        { id: 'a1', name: 'A1', transport: { type: 'http', url: 'http://x' } },
-        { id: 'a2', name: 'A2', transport: { type: 'http', url: 'http://y' } },
+        { id: 'a1', name: 'A1', protocol: 'v1', transport: { type: 'http', url: 'http://x' } },
+        { id: 'a2', name: 'A2', protocol: 'v1', transport: { type: 'http', url: 'http://y' } },
       ],
     });
     await vi.runAllTimersAsync();

@@ -1,39 +1,36 @@
-import type {
-  ContentBlock,
-  SessionId,
-  SessionInfo,
-  StopReason,
-  ToolCall,
-  ToolCallUpdate,
-  ToolCallContent,
-  Implementation,
-  AgentCapabilities,
-  SessionUpdate,
-  PermissionOption,
-  ClientCapabilities,
-  PlanEntry,
-  AuthMethod,
-  AvailableCommand,
-  PromptResponse,
-  UsageUpdate,
-  SessionConfigOption,
-  PromptCapabilities,
-  SessionConfigSelectOptions,
-  SessionConfigSelectGroup,
-  AuthMethodEnvVar,
-  ToolCallLocation,
-  ToolKind,
-} from '@agentclientprotocol/sdk';
-export { RequestError } from '@agentclientprotocol/sdk';
+import type { ContentBlock, SessionId, SessionInfo, StopReason, ToolCall, ToolCallUpdate, Implementation,
+  AgentCapabilities, AuthMethod, PermissionOption, PlanEntry, PromptResponse, PromptReceipt,
+  SessionConfigOption, TerminalPatch } from './domain';
+export type * from './domain';
+export type * from './host';
+export { RequestError } from '@agentclientprotocol/sdk/unstable';
 import type { AcpTransport } from '../transport/types';
+import type { AcpProtocolPreference, AcpProtocolVersion } from '../protocol/types';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+export type ForegroundState = 'idle' | 'running' | 'requires_action' | 'unknown' | 'unconfirmed';
+export type PromptResult = PromptResponse | PromptReceipt;
+export type SubmissionState =
+  | { status: 'pending' }
+  | { status: 'accepted'; receipt: PromptReceipt; echoed: boolean }
+  | { status: 'disconnected'; receipt?: PromptReceipt }
+  | { status: 'completed'; response: PromptResponse }
+  | { status: 'failed'; error: string }
+  | { status: 'cancelled' };
+
+export interface PromptSubmission {
+  id: string;
+  content: ContentBlock[];
+  state: SubmissionState;
+}
 
 export type MessagePart =
   | { type: 'content'; content: ContentBlock[] }
   | { type: 'thought'; thought: ContentBlock[]; expanded?: boolean }
   | { type: 'tool_calls'; toolCalls: ToolCallState[] }
-  | { type: 'plan'; plan: PlanEntry[] };
+  | { type: 'plan'; plan: PlanEntry[]; planId?: string; markdown?: string; path?: string | null }
+  | { type: 'notice'; title: string; description?: string | null; severity?: string };
 
 export interface Message {
   id: string;
@@ -41,6 +38,9 @@ export interface Message {
   parts: MessagePart[];
   timestamp: number;
   stopReason?: StopReason;
+  /** Original agent-owned v2 ID; `id` is namespaced by entity type. */
+  protocolMessageId?: string;
+  _meta?: Record<string, unknown> | null;
 }
 
 /**
@@ -68,6 +68,7 @@ export interface Session extends SessionInfo {
 export interface AcpClientConfig {
   transport: TransportConfig;
   clientInfo?: Implementation;
+  protocol: AcpProtocolPreference;
 }
 
 export type TransportConfig =
@@ -83,14 +84,18 @@ export interface SessionMeta {
   updatedAt?: string;
   agentId: string;
   loaded: boolean;
+  additionalDirectories?: string[];
+  archived?: boolean | null;
+  _meta?: Record<string, unknown> | null;
 }
 
 export interface AgentConfig {
   id: string;
   name: string;
   transport: TransportConfig;
+  /** Wire protocol used for this agent. No automatic fallback. */
+  protocol: AcpProtocolPreference;
   clientInfo?: Implementation;
-  clientCapabilities?: ClientCapabilities;
 }
 
 export interface AgentConnection {
@@ -100,6 +105,9 @@ export interface AgentConnection {
   agentInfo: Implementation | null;
   capabilities: AgentCapabilities | null;
   authMethods: AuthMethod[];
+  /** Protocol version selected during initialization, when connected. */
+  protocolVersion?: AcpProtocolVersion;
+  hasSession?: boolean;
   /**
    * Agent-level cache of the most recently observed `configOptions`
    * (from NewSessionResponse / LoadSessionResponse / set_config_option).
@@ -121,9 +129,25 @@ export interface PermissionRequest {
   id: string;
   sessionId: SessionId;
   toolCall: ToolCallUpdate;
+  title?: string;
+  description?: string;
+  subject?: {
+    type: string;
+    command?: string;
+    cwd?: string;
+    toolCallId?: string | null;
+    terminalId?: string | null;
+  };
   options: Array<PermissionOption>;
   resolve: (optionId: string) => void;
   reject: () => void;
+}
+
+/** Agent-owned display terminal state from ACP v2. */
+export interface AgentTerminalState extends TerminalPatch {
+  /** Decoded bytes for hosts that render a terminal transcript or emulator. */
+  outputBytes?: Uint8Array;
+  outputChunks?: string[];
 }
 
 export interface FileTreeNode {
@@ -219,5 +243,3 @@ export interface UpdaterState {
   /** Download/install progress in the range 0..1, when applicable */
   progress?: number;
 }
-
-export type { ContentBlock, SessionId, SessionInfo, SessionUpdate, StopReason, ToolCall, ToolCallUpdate, ToolCallContent, Implementation, AgentCapabilities, PermissionOption, ClientCapabilities, PlanEntry, AuthMethod, AvailableCommand, PromptResponse, UsageUpdate, SessionConfigOption, PromptCapabilities, SessionConfigSelectOptions, SessionConfigSelectGroup, AuthMethodEnvVar, ToolCallLocation, ToolKind };

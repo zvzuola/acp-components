@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { sessionStore } from './sessionStore';
-import type { Message, ToolCallState, PermissionRequest } from '../types';
+import type { ForegroundActivity, Message, ToolCallState, PermissionRequest } from '../types';
 import type { ContentBlock, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand } from '@agentclientprotocol/sdk';
 
 const SID = 'sess-1';
@@ -37,7 +37,115 @@ beforeEach(() => {
   resetStore();
 });
 
+describe('sessionStore — foreground snapshots', () => {
+  it('derives foreground errors from each complete snapshot', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'first' } });
+    expect(getState().foregroundError).toBe('first');
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'second' } });
+    expect(getState().foregroundError).toBe('second');
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error' });
+    expect(getState().foregroundError).toBe('Agent work failed');
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'end_turn' });
+    expect(getState().foregroundError).toBeNull();
+  });
+
+  it('exposes an error from the first mirrored child snapshot', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.updateSubagent(SID, { sessionId: 'child', state: {
+      state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Worker failed' },
+    } });
+    expect(sessionStore.getState().sessions.get('child')?.foregroundError).toBe('Worker failed');
+  });
+
+  it('keeps all public state representations in sync for legacy streaming and manual state changes', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'old' }, usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } });
+    store.setIsStreaming(SID, true);
+    expect(getState()).toMatchObject({ isStreaming: true, foregroundState: 'running', foreground: { state: 'running' }, foregroundError: null });
+    expect(getState().foreground).not.toHaveProperty('error');
+    expect(getState().foreground).not.toHaveProperty('usage');
+    store.setIsStreaming(SID, false);
+    expect(getState()).toMatchObject({ isStreaming: false, foregroundState: 'idle', foreground: { state: 'idle' } });
+    store.setForegroundState(SID, 'requires_action');
+    expect(getState()).toMatchObject({ isStreaming: true, foregroundState: 'requires_action', foreground: { state: 'requires_action' } });
+    store.setForegroundState(SID, 'unconfirmed');
+    expect(getState()).toMatchObject({ isStreaming: false, foregroundState: 'unconfirmed', foreground: { state: 'unconfirmed' } });
+  });
+
+  it('replaces snapshot metadata instead of merging or applying null-key deletion', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.setForegroundActivity(SID, { state: 'running', _meta: { old: 1 } });
+    store.setForegroundActivity(SID, { state: 'idle', _meta: { fresh: 2, nullable: null } });
+    expect(getState().foreground._meta).toEqual({ fresh: 2, nullable: null });
+    store.setForegroundActivity(SID, { state: 'running' });
+    expect(getState().foreground._meta).toBeUndefined();
+    store.setForegroundActivity(SID, { state: 'idle', _meta: { next: true } });
+    store.setForegroundActivity(SID, { state: 'running', _meta: null });
+    expect(getState().foreground._meta).toBeNull();
+    store.setForegroundActivity(SID, { state: 'idle', _meta: {} });
+    expect(getState().foreground._meta).toEqual({});
+  });
+
+  it('synchronizes direct child states to parent associations and accepts duplicate mirrors', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.updateSubagent(SID, { sessionId: 'child', title: 'Worker', state: { state: 'running' }, canCancel: true, _meta: { retained: 1 } });
+    expect(sessionStore.getState().sessions.get('child')).toMatchObject({ foregroundState: 'running', isStreaming: true });
+    const failure: ForegroundActivity = { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'failed', data: { retryable: true } },
+      usage: { totalTokens: 3, inputTokens: 2, outputTokens: 1 }, _meta: { snapshot: true } };
+    store.setForegroundActivity('child', failure);
+    expect(getState().subagents.get('child')).toMatchObject({ title: 'Worker', canCancel: true, state: failure, _meta: { retained: 1 } });
+    store.updateSubagent(SID, { sessionId: 'child', state: failure });
+    expect(getState().subagents.get('child')?.state).toEqual(failure);
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual(failure);
+    store.updateSubagent(SID, { sessionId: 'child', description: 'New description' });
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual(failure);
+    store.updateSubagent(SID, { sessionId: 'child', state: { state: 'running' } });
+    expect(getState().subagents.get('child')?.state).toEqual({ state: 'running' });
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual({ state: 'running' });
+    store.updateSubagent(SID, { sessionId: 'child', state: null });
+    expect(getState().subagents.get('child')?.state).toBeNull();
+    expect(sessionStore.getState().sessions.get('child')).toMatchObject({ foregroundState: 'unconfirmed', isStreaming: false, foreground: { state: 'unconfirmed' } });
+  });
+});
+
 describe('sessionStore — lifecycle', () => {
+  it('keeps acceptance evidence across a disconnect/receipt race without reopening the submission', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 's1', content: [], state: { status: 'pending' } });
+    store.disconnectSubmissions(SID, new Set(['s1']));
+    store.settleSubmission(SID, 's1', { status: 'accepted', receipt: { messageId: 'm1' }, echoed: false });
+    expect(getState().submissions.get('s1')?.state).toEqual({ status: 'disconnected', receipt: { messageId: 'm1' } });
+    expect(getState().foregroundState).toBe('unconfirmed');
+  });
+
+  it('does not mark a different connection submission as disconnected', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 'old', content: [], state: { status: 'pending' } });
+    store.addSubmission(SID, { id: 'new', content: [], state: { status: 'pending' } });
+    store.disconnectSubmissions(SID, new Set(['old']));
+    expect(getState().submissions.get('new')?.state).toEqual({ status: 'pending' });
+  });
+
+  it('does not dismiss pending submissions and removes settled status without changing history', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addSubmission(SID, { id: 's1', content: [], state: { status: 'pending' } });
+    store.dismissSubmission(SID, 's1');
+    expect(getState().submissions.size).toBe(1);
+    store.settleSubmission(SID, 's1', { status: 'failed', error: 'rejected' });
+    store.dismissSubmission(SID, 's1');
+    expect(getState().submissions.size).toBe(0);
+    expect(getState().messages).toEqual([]);
+  });
+
   it('ensureSession creates an empty session and is idempotent', () => {
     sessionStore.getState().ensureSession(SID);
     sessionStore.getState().ensureSession(SID);
@@ -185,6 +293,65 @@ describe('sessionStore — appendThought', () => {
     expect(parts).toHaveLength(2);
     expect(parts[0].type).toBe('content');
     expect(parts[1].type).toBe('thought');
+  });
+});
+
+describe('sessionStore — v2 replacement semantics', () => {
+  beforeEach(() => {
+    sessionStore.getState().ensureSession(SID);
+  });
+
+  it('distinguishes omitted, replacement, and null message content', () => {
+    sessionStore.getState().appendContent(SID, 'm1', 'agent', textBlock('old'));
+    sessionStore.getState().replaceContent(SID, 'm1', 'agent', undefined);
+    expect(getState().messages[0].parts).toEqual([{ type: 'content', content: [textBlock('old')] }]);
+
+    sessionStore.getState().replaceContent(SID, 'm1', 'agent', [textBlock('new')]);
+    expect(getState().messages[0].parts).toEqual([{ type: 'content', content: [textBlock('new')] }]);
+
+    sessionStore.getState().replaceContent(SID, 'm1', 'agent', null);
+    expect(getState().messages[0].parts).toEqual([]);
+  });
+
+  it('replaces only the addressed message part', () => {
+    sessionStore.getState().appendContent(SID, 'm1', 'agent', textBlock('answer'));
+    sessionStore.getState().upsertToolCall(SID, {
+      toolCallId: 'tool-1', title: 'Read', kind: 'read', status: 'completed', content: [],
+    });
+    const message = getState().messages.find((entry) => entry.id === 'm1')!;
+    expect(message.parts.map((part) => part.type)).toEqual(['content', 'tool_calls']);
+
+    // A whole-message update may replace content without deleting unrelated
+    // parts if a host has coalesced them into the same application message.
+    sessionStore.getState().replaceContent(SID, 'm1', 'agent', [textBlock('updated')]);
+    const updated = getState().messages.find((entry) => entry.id === 'm1')!;
+    expect(updated.parts[0]).toEqual({ type: 'content', content: [textBlock('updated')] });
+    expect(updated.parts[1].type).toBe('tool_calls');
+  });
+
+  it('appends independently encoded terminal chunks as decoded bytes', () => {
+    sessionStore.getState().updateTerminal(SID, { terminalId: 'term', outputBase64: 'SGU=' });
+    sessionStore.getState().appendTerminalOutput(SID, 'term', 'bGxv');
+    const terminal = getState().terminals.get('term')!;
+    expect(new TextDecoder().decode(terminal.outputBytes)).toBe('Hello');
+
+    sessionStore.getState().updateTerminal(SID, { terminalId: 'term', outputBase64: 'TmV3' });
+    expect(new TextDecoder().decode(getState().terminals.get('term')!.outputBytes)).toBe('New');
+    expect(getState().terminals.get('term')!.outputChunks).toEqual([]);
+  });
+
+  it('updates and removes plans independently by plan id', () => {
+    const first = [{ content: 'first', priority: 'high', status: 'pending' }] as PlanEntry[];
+    const second = [{ content: 'second', priority: 'low', status: 'pending' }] as PlanEntry[];
+    sessionStore.getState().upsertPlan(SID, 'p1', first);
+    sessionStore.getState().upsertPlan(SID, 'p2', second);
+    sessionStore.getState().upsertPlan(SID, 'p1', [{ ...first[0], status: 'completed' }]);
+    sessionStore.getState().removePlan(SID, 'p1');
+
+    const plans = getState().messages.flatMap((message) => message.parts.filter((part) => part.type === 'plan'));
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toMatchObject({ planId: 'p2', plan: second });
+    expect(getState().plan).toEqual(second);
   });
 });
 

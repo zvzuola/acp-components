@@ -226,29 +226,34 @@ function WorkspaceGroup({ cwd, workspace, isWorkspaceActive, onSelectSession }: 
   // between direct-create and picker as sessions come and go.
   const directNew = agentList.length === 1;
 
-  // "Load more" — true if any agent in this workspace still has a cursor.
-  const hasMore = useAcpStore(
-    (s) => (s.workspaces.get(cwd)?.sessionListCursors?.size ?? 0) > 0,
-  );
+  // A removed or disconnected agent cannot service a page request.
+  const hasMore = sessions.length > 0 && Array.from(workspace.sessionListCursors.keys())
+    .some((agentId) => agents.get(agentId)?.status === 'connected');
+  const loadingMoreRef = useRef(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
   const handleLoadMore = useCallback(async () => {
-    if (loadingMore) return;
+    if (loadingMoreRef.current) return;
     // Load the next page for every agent that still has a cursor in this
     // workspace; with agent grouping gone there is no single "owner" agent
     // for the button, so we fan out. loadMoreSessions is a no-op when the
     // cursor is already gone.
     const cursors = acpStore.getState().workspaces.get(cwd)?.sessionListCursors;
     if (!cursors) return;
+    const agentIds = Array.from(cursors.keys()).filter((agentId) => acpStore.getState().agents.get(agentId)?.status === 'connected');
+    if (agentIds.length === 0) return;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
-      await Promise.all(
-        Array.from(cursors.keys()).map((agentId) => loadMoreSessions(agentId, cwd)),
-      );
+      const results = await Promise.allSettled(agentIds.map((agentId) => loadMoreSessions(agentId, cwd)));
+      for (const result of results) {
+        if (result.status === 'rejected') console.error('Failed to load more sessions:', result.reason);
+      }
     } finally {
+      loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [loadingMore, loadMoreSessions, cwd]);
+  }, [loadMoreSessions, cwd]);
 
   const handleNewSession = useCallback(async (agentId?: string) => {
     // directNew callers omit agentId; dropdown callers pass it. With multiple

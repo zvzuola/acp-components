@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-用于构建 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 客户端的生产级 React 组件库与框架无关核心。
+用于构建支持 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) v1 和 v2 协议客户端的生产级 React 组件库与框架无关核心。
 
 [![CI](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml/badge.svg)](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml)
 [![npm core](https://img.shields.io/npm/v/@acp-components/core?label=core)](https://www.npmjs.com/package/@acp-components/core)
@@ -30,6 +30,7 @@ pnpm dev:all
 
 ## 特性
 
+- **ACP v1 和 v2** — 通过统一的客户端和 UI 连接两种协议的 Agent。每个 Agent 显式指定 `protocol: 'v1'` 或 `'v2'`，不同版本可同时使用，不自动探测或回退。ACP v2 目前仍为实验性协议。
 - **多 Agent 支持** — 同时连接多个 ACP Agent，每个 Agent 拥有独立的传输层、能力和会话管理。用户添加的 Agent 会持久化到 `storage('agents')` 并在下次启动时恢复；内置（宿主提供的）Agent 不可被用户移除
 - **多工作区支持** — 按工作目录（cwd）组织会话，可无缝切换工作区。工作区列表通过内置的 `<PlatformWorkspacesAuto>` 驱动持久化到 `storage('workspaces')`
 - **多会话支持** — 并发运行多个会话并在可拖拽的分割窗格中并排查看；每个会话拥有完全隔离的状态（消息、流式、工具调用、权限）。按会话分批聚合让并发流互不干扰
@@ -109,6 +110,7 @@ function App() {
             {
               id: 'main',
               name: '主 Agent',
+              protocol: 'v1',
               transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
             },
           ]}
@@ -126,6 +128,23 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 
 `WorkbenchShell` 持有当前视图状态及内置导航（New Session、Skills）。首次启动默认进入 New Session 视图，一旦有会话激活即自动切回会话视图。`SessionList` 内部的目录选择由 `usePlatform().dialogs?.openFilePicker()` 驱动——无需 `onBrowse` prop。
 
+### ACP 协议版本
+
+每个 Agent 必须显式设置 `protocol: 'v1'` 或 `protocol: 'v2'`，与目标 Agent 的协议版本一致。同一工作台中的不同 Agent 可以使用不同版本。客户端不会自动检测或降级，版本不匹配时会返回初始化错误。
+
+```tsx
+import type { AgentConfig } from '@acp-components/core';
+
+const agent: AgentConfig = {
+  id: 'v2-agent',
+  name: 'ACP v2 Agent',
+  protocol: 'v2',
+  transport: { type: 'websocket', url: 'ws://localhost:3100' },
+};
+```
+
+ACP v1 的 `prompt()` 在本轮执行结束后返回；ACP v2 的 `prompt()` 返回消息插入回执，前台工作状态独立上报。ACP v2 目前仍为实验性协议，可选功能取决于 Agent 声明的能力。生命周期细节及支持范围见 [ACP 兼容性说明](docs/ACP_COMPATIBILITY.md)。
+
 ### 多 Agent 示例
 
 同时连接不同模式下的多个 Agent：
@@ -136,11 +155,13 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
     {
       id: 'craft',
       name: 'Craft Agent',
+      protocol: 'v1',
       transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
     },
     {
       id: 'ask',
       name: 'Ask Agent',
+      protocol: 'v1',
       transport: { type: 'stdio', command: 'opencode', args: ['acp', '--mode', 'ask'] },
     },
   ]}
@@ -162,6 +183,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'desktop-agent',
   name: '桌面 Agent',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'opencode', args: ['acp'] },
 }
 
@@ -169,6 +191,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'http-agent',
   name: 'HTTP Agent',
+  protocol: 'v1',
   transport: { type: 'http', url: 'http://localhost:8080/acp', headers: { 'Authorization': 'Bearer token' } },
 }
 
@@ -176,6 +199,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'ws-agent',
   name: 'WebSocket Agent',
+  protocol: 'v1',
   transport: { type: 'websocket', url: 'ws://127.0.0.1:3100' },
 }
 
@@ -183,6 +207,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 {
   id: 'custom-agent',
   name: '自定义 Agent',
+  protocol: 'v1',
   transport: { type: 'custom', transport: myCustomTransport },
 }
 ```
@@ -323,7 +348,8 @@ i18n.changeLanguage('zh-CN'); // 切换为中文
 |-------|---------|----------|
 | `storage` | `storage(name?)` → 异步 KV 存储（`workspaces`、`agents`、i18n 均依赖它） | ✅ 始终必需 |
 | `fs` | `readDirectory`、`readFileContent`、`writeFileContent?`、`watchFileTree?` | 可选 |
-| `dialogs` | `openLink`、`openFilePicker`、`notify` | 可选 |
+| `terminal` | `create(options, context)` 返回 ACP v1 终端的输出、等待退出、终止及释放句柄 | 可选 |
+| `dialogs` | `openLink`、`openFilePicker`、`notify`、`elicitForm?`、`elicitUrl?`、`completeElicitation?` | 可选 |
 | `clipboard` | `writeText`、`readText?` | 可选 |
 | `openExternalEditor` | `(path, line?) => void` —— 将文件打开委托给宿主，绕过内置 `FileViewer` | 可选 |
 | `updater` | `state()`、`check()`、`install()` | 可选 |
@@ -346,7 +372,7 @@ import { acpStore, sessionStore, fileTreeStore, fileViewerStore, skillStore, cre
 const provider = createAcpProvider(
   {
     agents: [
-      { id: 'main', name: '主 Agent', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
+      { id: 'main', name: '主 Agent', protocol: 'v1', transport: { type: 'stdio', command: 'opencode', args: ['acp'] } },
     ],
   },
   stdioFactory,
@@ -371,7 +397,7 @@ const client = provider.getClient('main');
 await sendPrompt(client!, sessionId, blocks);
 
 // 5. 动态添加/移除 Agent
-await provider.addAgent({ id: 'analyze', name: '分析 Agent', transport: { type: 'websocket', url: 'ws://...' } });
+await provider.addAgent({ id: 'analyze', name: '分析 Agent', protocol: 'v1', transport: { type: 'websocket', url: 'ws://...' } });
 await provider.removeAgent('analyze');
 
 // 6. 销毁
@@ -468,6 +494,7 @@ class MyCustomTransport implements AcpTransport {
 <AcpProvider agents={[{
   id: 'custom',
   name: '自定义 Agent',
+  protocol: 'v1',
   transport: { type: 'custom', transport: new MyCustomTransport() },
 }]}>
 ```
@@ -480,7 +507,9 @@ class MyCustomTransport implements AcpTransport {
 
 ### 动态 Agent 管理
 
-Agent 可在运行时动态添加或移除。`useAcpContext()` 暴露的 `addAgent` / `removeAgent` 已包装持久化——它们将用户添加的 Agent 持久化到 `storage('agents')` 并在下次启动时恢复。内置 Agent（来自 `agents` prop）由宿主提供，不可移除：
+通过 `useAcpContext()` 的 `addAgent` 和 `removeAgent` 在运行时管理用户添加的 Agent。Provider 将连接配置保存到 `storage('agents')`，并在下次启动时恢复。通过 `agents` prop 提供的内置 Agent 不能由用户移除。
+
+持久化仅保存使用内置传输的 Agent 的 `id`、`name`、`protocol`、`transport` 和 `clientInfo`。宿主能力由 `Platform` 提供，不放在 `AgentConfig` 中：ACP v1 文件操作调用 `platform.fs`，v1 终端操作调用 `platform.terminal`，表单及 URL 交互调用 `platform.dialogs` 的可选方法。React 层只向 core 提供这些 ACP 所需方法，内置和恢复的 Agent 都根据宿主实现自动注册处理器、声明支持能力。详见 [ACP 兼容性说明](docs/ACP_COMPATIBILITY.md)。
 
 ```tsx
 const { addAgent, removeAgent } = useAcpContext();
@@ -489,6 +518,7 @@ const { addAgent, removeAgent } = useAcpContext();
 await addAgent({
   id: 'new-agent',
   name: '新 Agent',
+  protocol: 'v1',
   transport: { type: 'stdio', command: 'my-agent', args: ['acp'] },
 });
 
@@ -539,7 +569,7 @@ workspaces.forEach(ws => console.log(ws.cwd, ws.sessions.size));
 
 | 层级 | 技术 |
 |-------|-----------|
-| 协议 | `@agentclientprotocol/sdk`（ACP TypeScript SDK） |
+| 协议 | `@agentclientprotocol/sdk`（[ACP v1/v2 兼容性与宿主接入](docs/ACP_COMPATIBILITY.md)） |
 | 状态管理 | Zustand v5（vanilla store，无 React 依赖） |
 | UI 框架 | React 18 / 19 |
 | 代码编辑器 | Monaco（可选 peer 依赖，`FileViewer` 使用） |

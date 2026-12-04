@@ -1,12 +1,12 @@
 import React, { useRef, useMemo, useState, useCallback, useEffect } from 'react';
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
 import { CloseOutlined } from '@ant-design/icons';
-import { useSessionMessages, useSessionIsStreaming, useSessionPlan, useSessionAvailableCommands, useSessionPendingPermissions, useSessionQueuedMessages } from '../../hooks/useSession';
+import { useSessionMessages, useSessionIsStreaming, useSessionPlan, useSessionAvailableCommands, useSessionPendingPermissions, useSessionQueuedMessages, useSessionSubmissions, useSessionForegroundState, useSessionForegroundError } from '../../hooks/useSession';
 import { useAcpStore } from '../../hooks/useAcpStore';
 import { useFileViewer } from '../../hooks/useFileViewer';
 import { usePrompt } from '../../hooks/usePrompt';
 import { useComposerStorage } from '../../hooks/useComposerStorage';
-import { dequeuePrompt } from '@acp-components/core';
+import { dequeuePrompt, sessionStore } from '@acp-components/core';
 import type { SessionId, ContentBlock, PromptCapabilities } from '@acp-components/core';
 import type { Message } from '@acp-components/core';
 import { MessageBubble } from './MessageBubble';
@@ -167,18 +167,23 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
   const availableCommands = useSessionAvailableCommands(sessionId);
   const pendingPermissions = useSessionPendingPermissions(sessionId);
   const queuedMessages = useSessionQueuedMessages(sessionId);
+  const submissions = useSessionSubmissions(sessionId);
+  const foregroundState = useSessionForegroundState(sessionId);
+  const foregroundError = useSessionForegroundError(sessionId);
+  const unconfirmedSubmissions = submissions.filter(({ state }) => state.status !== 'completed' && !(state.status === 'accepted' && state.echoed));
   const { send, cancel } = usePrompt(sessionId);
-  const promptCapabilities = useAcpStore((s) => {
+  const agent = useAcpStore((s) => {
     if (!sessionId) return undefined;
     for (const [, ws] of s.workspaces) {
       const meta = ws.sessions.get(sessionId);
       if (meta) {
-        const agent = s.agents.get(meta.agentId);
-        return agent?.capabilities?.promptCapabilities;
+        return s.agents.get(meta.agentId);
       }
     }
     return undefined;
-  }) as PromptCapabilities | undefined;
+  });
+  const promptCapabilities: PromptCapabilities | undefined = agent?.capabilities?.promptCapabilities;
+  const usesReceipts = agent?.protocolVersion === 2;
   const { openFile: openFileAction } = useFileViewer();
   // Host override takes precedence; otherwise route to the global file viewer.
   const navigateFile = onNavigateFile ?? openFileAction;
@@ -232,13 +237,15 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
     async (blocks: ContentBlock[]) => {
       if (!sessionId) return;
       setComposerValue('');
-      await send(blocks);
+      await send(blocks).catch(() => {
+        // The submission record carries the failure or disconnect outcome.
+      });
     },
     [sessionId, send, setComposerValue],
   );
 
   const handleComposerCancel = useCallback(() => {
-    void cancel();
+    void cancel().catch((error: unknown) => console.error('ACP cancellation failed:', error));
   }, [cancel]);
 
   // Listen for user-initiated scroll events (wheel / touch) to detect when
@@ -423,6 +430,32 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
         )}
       </div>
       <div className={styles.acpChatBottom}>
+        {usesReceipts && unconfirmedSubmissions.length > 0 && (
+          <div className={styles.acpChatQueue} aria-label={t('chat.submissions')}>
+            {unconfirmedSubmissions.map(({ id, content, state }) => (
+              <div key={id} className={styles.acpChatQueueItem} role="status">
+                <span className={styles.acpChatQueueText}>
+                  {extractQueuedPreview(content, { image: t('chat.queueImage'), file: t('chat.queueFile') })}
+                </span>
+                <span title={state.status === 'failed' ? state.error : undefined}>
+                  {t(state.status === 'disconnected' && state.receipt ? 'submission.disconnectedAccepted' : `submission.${state.status}`)}
+                </span>
+                {state.status !== 'pending' && state.status !== 'accepted' && (
+                  <button
+                    type="button"
+                    className={styles.acpChatQueueRemove}
+                    aria-label={t('submission.dismiss')}
+                    onClick={() => sessionId && sessionStore.getState().dismissSubmission(sessionId, id)}
+                  >
+                    <CloseOutlined />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {(foregroundState === 'unknown' || foregroundState === 'unconfirmed') && <div role="status">{t('chat.activityUnconfirmed')}</div>}
+        {foregroundError && <div role="alert">{foregroundError}</div>}
         {plan.some((e) => e.status !== 'completed') && (
           <PlanView entries={plan} isStreaming={isStreaming} />
         )}
@@ -454,8 +487,9 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
             onChange={setComposerValue}
             onSend={handleComposerSend}
             onCancel={handleComposerCancel}
-            isStreaming={isStreaming}
-            disabled={!sessionId}
+            isStreaming={isStreaming || usesReceipts && submissions.some(({ state }) => state.status === 'pending')}
+            allowSendWhileStreaming={usesReceipts}
+            disabled={!sessionId || agent?.status === 'disconnected'}
             promptCapabilities={promptCapabilities}
             availableCommands={availableCommands}
             history={composerHistory}

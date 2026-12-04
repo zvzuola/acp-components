@@ -22,6 +22,15 @@
   // ChatView
   'chat.emptyState': '选择或创建一个会话以开始',
   'chat.title': '对话',
+  'chat.submissions': '消息提交',
+  'chat.activityUnconfirmed': '尚无法确认 Agent 的活动状态',
+  'submission.pending': '正在提交',
+  'submission.accepted': '已接受，等待消息回显',
+  'submission.disconnected': '连接已断开，重发前请确认',
+  'submission.disconnectedAccepted': '断线前已接受',
+  'submission.dismiss': '关闭提交状态',
+  'submission.failed': '提交未被接受',
+  'submission.cancelled': '接受前已取消',
   'chat.scrollToBottom': '滚动到底部',
   'chat.queueAriaLabel': '排队消息',
   'chat.dequeueMessage': '移出队列',
@@ -131,6 +140,7 @@
   'stopReason.max_turn_requests': '已达到最大轮次',
   'stopReason.refusal': '请求被拒绝',
   'stopReason.cancelled': '已取消',
+  'stopReason.error': 'Agent 执行失败',
 
   // LoginDialog
   'login.ariaLabel': '需要登录',
@@ -200,6 +210,7 @@
   'agentsView.name': '名称',
   'agentsView.namePlaceholder': '智能体名称',
   'agentsView.transport': '传输方式',
+  'agentsView.protocol': 'ACP 版本',
   'agentsView.transportUrl': '地址',
   'agentsView.transportUrlPlaceholder': 'ws://127.0.0.1:3100',
   'agentsView.transportCommand': '命令',

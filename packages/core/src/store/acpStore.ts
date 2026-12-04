@@ -1,6 +1,6 @@
 import { createStore } from 'zustand/vanilla';
 import type { SessionMeta, AgentConnection, WorkspaceState } from '../types';
-import type { SessionId, SessionInfo } from '@agentclientprotocol/sdk';
+import type { SessionId, SessionInfo } from '../types';
 import { sessionStore } from './sessionStore';
 
 interface PendingAuth {
@@ -111,6 +111,8 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
       const nextWorkspaces = new Map(state.workspaces);
       for (const [cwd, ws] of state.workspaces) {
         const nextSessions = new Map(ws.sessions);
+        const cursors = new Map(ws.sessionListCursors);
+        const hadCursor = cursors.delete(id);
         let changed = false;
         for (const [sid, meta] of ws.sessions) {
           if (meta.agentId === id) {
@@ -118,8 +120,8 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
             changed = true;
           }
         }
-        if (changed) {
-          nextWorkspaces.set(cwd, { ...ws, sessions: nextSessions });
+        if (changed || hadCursor) {
+          nextWorkspaces.set(cwd, { ...ws, sessions: nextSessions, sessionListCursors: cursors });
         }
       }
 
@@ -192,6 +194,9 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
           title: s.title ?? undefined,
           cwd: s.cwd,
           updatedAt: s.updatedAt ?? undefined,
+          additionalDirectories: s.additionalDirectories,
+          archived: s.archived,
+          _meta: s._meta,
           agentId,
           loaded: false,
         });
@@ -220,12 +225,15 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
           title: s.title ?? undefined,
           cwd: s.cwd,
           updatedAt: s.updatedAt ?? undefined,
+          additionalDirectories: s.additionalDirectories,
+          archived: s.archived,
+          _meta: s._meta,
           agentId,
           loaded: false,
         });
       }
       const cursors = new Map(ws.sessionListCursors);
-      if (nextCursor) {
+      if (nextCursor !== null) {
         cursors.set(agentId, nextCursor);
       } else {
         cursors.delete(agentId);

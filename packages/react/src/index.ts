@@ -86,9 +86,10 @@ export type {
 export { useAcpProvider } from './hooks/useAcpProvider';
 export { useAcpStore } from './hooks/useAcpStore';
 export { useSessionStore } from './hooks/useSessionStore';
+export { useSessionSubmissions, useSessionForegroundState, useSessionForegroundError } from './hooks/useSession';
 export { useSessions } from './hooks/useSessions';
 export { useWorkspaces } from './hooks/useWorkspaces';
-export { useSessionMessages, useSessionIsStreaming, useSessionPlan, useSessionAvailableCommands, useSessionPendingToolCalls, useSessionPendingPermissions, useSessionConfigOptions, useSessionUsage, useSessionQueuedMessages } from './hooks/useSession';
+export { useSessionMessages, useSessionIsStreaming, useSessionPlan, useSessionAvailableCommands, useSessionPendingToolCalls, useSessionPendingPermissions, useSessionConfigOptions, useSessionUsage, useSessionQueuedMessages, useSessionTerminals } from './hooks/useSession';
 export { usePrompt } from './hooks/usePrompt';
 export { useComposerStorage } from './hooks/useComposerStorage';
 export { useToolCalls } from './hooks/useToolCalls';
@@ -119,6 +120,8 @@ export type {
   Dialogs,
   OpenExternalEditor,
   PlatformSystem,
+  PlatformProcess,
+  PlatformTerminal,
   Updater,
   PlatformProviderProps,
   PlatformMenu,
@@ -130,11 +133,19 @@ export type { SettingsContextValue } from './context/SettingsContext';
 
 // Re-export types from core for convenience
 export type {
+  AcpProtocolPreference,
+  HostRequestContext,
+  HostTerminal,
+  HostTerminalOptions,
+  HostFormRequest,
+  HostUrlRequest,
+  HostElicitationResult,
   Session,
   Message,
   ToolCallState,
   TransportConfig,
   PermissionRequest,
+  AgentTerminalState,
   ConnectionStatus as ConnectionStatusType,
   MessagePart,
   AgentConfig,

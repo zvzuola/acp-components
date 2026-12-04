@@ -1,8 +1,22 @@
-import type { SessionId, SessionConfigOption } from '@agentclientprotocol/sdk';
+import type { AvailableCommand, SessionId, SessionConfigOption } from '../types';
 import type { AcpClient } from '../client/AcpClient';
 import { acpStore, findWorkspaceBySession } from '../store/acpStore';
 import { sessionStore } from '../store/sessionStore';
 import type { SessionMeta } from '../types';
+
+function applySessionSetup(client: AcpClient, sessionId: SessionId, response: {
+  configOptions?: SessionConfigOption[] | null;
+  availableCommands?: AvailableCommand[] | null;
+}): void {
+  const store = sessionStore.getState();
+  if (client.protocolVersion === 2) {
+    store.setConfigOptions(sessionId, response.configOptions ?? []);
+    store.setAvailableCommands(sessionId, response.availableCommands ?? []);
+  } else {
+    if (response.configOptions) store.setConfigOptions(sessionId, response.configOptions);
+    if (response.availableCommands) store.setAvailableCommands(sessionId, response.availableCommands);
+  }
+}
 
 /**
  * Cache the most recently observed `configOptions` on the owning agent so
@@ -27,9 +41,7 @@ export async function createSession(client: AcpClient, agentId: string, cwd: str
   const meta: SessionMeta = { id: res.sessionId, cwd, agentId, loaded: true };
   acpStore.getState().addSession(meta);
   sessionStore.getState().ensureSession(res.sessionId);
-  if (res.configOptions) {
-    sessionStore.getState().setConfigOptions(res.sessionId, res.configOptions);
-  }
+  applySessionSetup(client, res.sessionId, res);
   cacheAgentConfigOptions(agentId, res.configOptions);
   return res.sessionId;
 }
@@ -46,18 +58,16 @@ export async function forkSession(client: AcpClient, sourceSessionId: SessionId)
   const meta: SessionMeta = { id: res.sessionId, cwd, agentId: sourceMeta.agentId, loaded: true };
   acpStore.getState().addSession(meta);
   sessionStore.getState().ensureSession(res.sessionId);
-  if (res.configOptions) {
-    sessionStore.getState().setConfigOptions(res.sessionId, res.configOptions);
-  }
+  applySessionSetup(client, res.sessionId, res);
+  cacheAgentConfigOptions(sourceMeta.agentId, res.configOptions);
   return res.sessionId;
 }
 
 export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: string): Promise<void> {
   sessionStore.getState().resetSession(sessionId);
+  if (client.protocolVersion === 2) sessionStore.getState().setForegroundState(sessionId, 'unconfirmed');
   const res = await client.loadSession(sessionId, cwd);
-  if (res.configOptions) {
-    sessionStore.getState().setConfigOptions(sessionId, res.configOptions);
-  }
+  applySessionSetup(client, sessionId, res);
   const agentId = agentIdForSession(sessionId);
   if (agentId) cacheAgentConfigOptions(agentId, res.configOptions);
   acpStore.getState().updateSession(sessionId, { loaded: true });
@@ -94,7 +104,7 @@ export async function deleteSession(client: AcpClient, sessionId: SessionId): Pr
 export async function refreshSessions(client: AcpClient, agentId: string, cwd: string): Promise<void> {
   const res = await client.listSessions(undefined, cwd);
   acpStore.getState().setSessions(res.sessions, agentId, cwd);
-  if (res.nextCursor) {
+  if (res.nextCursor != null) {
     acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
   }
 }
@@ -113,9 +123,11 @@ export async function setSessionConfigOption(
   const prev = sessionStore.getState().sessions.get(sessionId)?.configOptions;
   try {
     const res = await client.setSessionConfigOption(sessionId, configId, value);
-    sessionStore.getState().setConfigOptions(sessionId, res.configOptions);
+    if (res.configOptions) {
+      sessionStore.getState().setConfigOptions(sessionId, res.configOptions);
+    }
     const agentId = agentIdForSession(sessionId);
-    if (agentId) cacheAgentConfigOptions(agentId, res.configOptions);
+    if (agentId && res.configOptions) cacheAgentConfigOptions(agentId, res.configOptions);
   } catch {
     if (prev) {
       sessionStore.getState().setConfigOptions(sessionId, prev);
@@ -126,6 +138,10 @@ export async function setSessionConfigOption(
 export async function authenticate(client: AcpClient, methodId: string): Promise<void> {
   await client.authenticate(methodId);
   acpStore.getState().clearAuthRequired();
+}
+
+export async function logout(client: AcpClient): Promise<void> {
+  await client.logout();
 }
 
 export async function authenticateWithEnv(

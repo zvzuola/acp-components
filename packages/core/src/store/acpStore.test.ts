@@ -75,6 +75,19 @@ describe('acpStore — workspaces', () => {
 });
 
 describe('acpStore — agents', () => {
+  it('removes only that agent\'s pagination cursors, including empty workspaces', () => {
+    const store = acpStore.getState();
+    store.addWorkspace('/a');
+    store.addWorkspace('/empty');
+    store.addAgent(makeAgent('a1'));
+    store.addAgent(makeAgent('a2'));
+    store.appendSessions([makeSessionInfo('s1', '/a')], 'a1', '/a', 'next-a1');
+    store.appendSessions([makeSessionInfo('s2', '/a')], 'a2', '/a', 'next-a2');
+    store.appendSessions([], 'a1', '/empty', 'stale');
+    store.removeAgent('a1');
+    expect(acpStore.getState().workspaces.get('/a')!.sessionListCursors).toEqual(new Map([['a2', 'next-a2']]));
+    expect(acpStore.getState().workspaces.get('/empty')!.sessionListCursors.size).toBe(0);
+  });
   it('addAgent / updateAgent mutate the agents map', () => {
     acpStore.getState().addAgent(makeAgent('a1'));
     acpStore.getState().updateAgent('a1', { status: 'connected', agentInfo: { name: 'A1', version: '1.0' } });
@@ -172,6 +185,11 @@ describe('acpStore — session list sync', () => {
     const ws = acpStore.getState().workspaces.get('/a')!;
     expect(ws.sessionListCursors.has('a1')).toBe(false);
     expect([...ws.sessions.keys()]).toEqual(['s1', 's2']);
+  });
+
+  it('keeps an empty string as an opaque pagination cursor', () => {
+    acpStore.getState().appendSessions([makeSessionInfo('s1', '/a')], 'a1', '/a', '');
+    expect(acpStore.getState().workspaces.get('/a')!.sessionListCursors.get('a1')).toBe('');
   });
 
   it('setSessions is a no-op when the workspace does not exist', () => {

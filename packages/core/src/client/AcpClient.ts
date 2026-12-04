@@ -1,39 +1,26 @@
-import {
-  client,
-  methods,
-  type ClientConnection,
-  type ClientContext,
-  type SessionNotification,
-  type RequestPermissionRequest,
-  type RequestPermissionResponse,
-  type PromptRequest,
-  type PromptResponse,
-  type NewSessionRequest,
-  type NewSessionResponse,
-  type InitializeRequest,
-  type InitializeResponse,
-  type ListSessionsRequest,
-  type ListSessionsResponse,
-  type LoadSessionRequest,
-  type LoadSessionResponse,
-  type SetSessionConfigOptionRequest,
-  type SetSessionConfigOptionResponse,
-  type CancelNotification,
-  type ClientCapabilities,
-  type CloseSessionRequest,
-  type CloseSessionResponse,
-  type DeleteSessionRequest,
-  type DeleteSessionResponse,
-  type ForkSessionRequest,
-  type ForkSessionResponse,
-  type AuthenticateRequest,
-  type AuthenticateResponse,
-  type AgentCapabilities,
-} from '@agentclientprotocol/sdk';
+import type {
+  AgentCapabilities,
+  AcpHost,
+  Implementation,
+  InitializeResult,
+  ContentBlock,
+  SessionCreated,
+  SessionPage,
+  SessionSetup,
+  WithMetadata,
+  PermissionResponse,
+  McpServer,
+} from '../types';
 import { HttpTransport, WebSocketTransport } from '../transport';
 import type { AcpTransport, StdioTransportOptions } from '../transport';
-import type { ConnectionStatus, Implementation, TransportConfig } from '../types';
+import type { ConnectionStatus, TransportConfig, PromptResult } from '../types';
 import type { Skill } from '../store/skillStore';
+import { ProtocolConnection } from '../protocol';
+import type { AcpProtocolPreference, AcpProtocolVersion, NormalizedPermissionRequest, ProtocolSessionNotification } from '../protocol';
+import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import type { SessionEventHandler } from '../protocol/types';
+
+export type { McpServer } from '../types';
 
 /**
  * Host-injected factory that turns a stdio spawn config into a concrete
@@ -45,8 +32,15 @@ import type { Skill } from '../store/skillStore';
  */
 export type StdioTransportFactory = (options: StdioTransportOptions) => AcpTransport;
 
-export type SessionUpdateHandler = (update: SessionNotification) => void;
-export type PermissionHandler = (request: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
+/** Host-native runner for ACP terminal authentication. */
+export type TerminalAuthFactory = (options: {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+}) => Promise<void>;
+
+export type SessionUpdateHandler = (update: ProtocolSessionNotification) => void;
+export type PermissionHandler = (request: NormalizedPermissionRequest, signal?: AbortSignal) => Promise<PermissionResponse>;
 
 /**
  * A skill entry already normalized to the core `Skill` shape, paired with the
@@ -151,20 +145,23 @@ function createTransport(
 }
 
 export class AcpClient {
-  private connection: ClientConnection | null = null;
-  private context: ClientContext | null = null;
+  private connection: ProtocolConnection | null = null;
   private transport: AcpTransport | null = null;
   private _transportConfig: TransportConfig | null = null;
   private _status: ConnectionStatus = 'disconnected';
   private _agentInfo: Implementation | null = null;
   private _capabilities: AgentCapabilities | null = null;
+  private _initialization: InitializeResult | null = null;
+  private _hasSession = false;
   private _clientInfo: Implementation | undefined = undefined;
-  private _clientCapabilities: ClientCapabilities | undefined = undefined;
+  private protocolPreference: AcpProtocolPreference = 'v1';
 
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
+  private sessionEventHandlers = new Set<SessionEventHandler>();
   private permissionHandler: PermissionHandler | null = null;
   private statusHandlers = new Set<(status: ConnectionStatus) => void>();
   private closeHandlers = new Set<() => void>();
+  private closeNotified = false;
   /**
    * Host-injected stdio transport factory (`Platform.process.createStdioTransport`).
    * Resolved by the React `AcpProvider` and injected before `connect()`. `null`
@@ -172,6 +169,10 @@ export class AcpClient {
    * throws in `createTransport`.
    */
   private stdioFactory: StdioTransportFactory | null = null;
+  private terminalAuthFactory: TerminalAuthFactory | null = null;
+  private authMethods: import('../types').AuthMethod[] = [];
+
+  constructor(private readonly host: AcpHost = {}, private readonly agentId = '') {}
 
   /**
    * Inject the host stdio transport factory. Called once by the provider before
@@ -180,6 +181,10 @@ export class AcpClient {
    */
   setStdioTransportFactory(factory: StdioTransportFactory | null): void {
     this.stdioFactory = factory;
+  }
+
+  setTerminalAuthFactory(factory: TerminalAuthFactory | null): void {
+    this.terminalAuthFactory = factory;
   }
 
   get status(): ConnectionStatus {
@@ -194,13 +199,50 @@ export class AcpClient {
     return this._capabilities;
   }
 
+  /** Normalized initialization plus its unmodified, version-tagged source. */
+  get initialization(): InitializeResult | null {
+    return this._initialization;
+  }
+
+  get hasSession(): boolean {
+    return this._hasSession;
+  }
+
+  get protocolVersion(): AcpProtocolVersion | null {
+    return this.connection?.version ?? null;
+  }
+
   get signal(): AbortSignal | undefined {
     return this.connection?.signal;
+  }
+
+  /** Native draft-v2 API, including typed requests for optional capabilities. */
+  get v2(): V2.ClientContext | null {
+    return this._status === 'connected' ? this.connection?.current.v2 ?? null : null;
+  }
+
+  get v2Capabilities(): V2.AgentCapabilities | null {
+    return this._status === 'connected' ? this.connection?.current.v2Capabilities ?? null : null;
+  }
+
+  hasPendingPrompt(sessionId: string): boolean {
+    return this.connection?.current.hasPendingPrompt?.(sessionId) ?? false;
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    return this.connection?.current.isSessionRunning?.(sessionId) ?? false;
   }
 
   private setStatus(status: ConnectionStatus): void {
     this._status = status;
     for (const h of this.statusHandlers) h(status);
+  }
+
+  private notifyClosed(): void {
+    if (this.closeNotified) return;
+    this.closeNotified = true;
+    this.setStatus('disconnected');
+    for (const h of this.closeHandlers) h();
   }
 
   onStatusChange(handler: (status: ConnectionStatus) => void): () => void {
@@ -218,11 +260,18 @@ export class AcpClient {
     return () => this.sessionUpdateHandlers.delete(handler);
   }
 
+  /** Version-independent events for stores and host UI. */
+  onSessionEvent(handler: SessionEventHandler): () => void {
+    this.sessionEventHandlers.add(handler);
+    return () => this.sessionEventHandlers.delete(handler);
+  }
+
   setPermissionHandler(handler: PermissionHandler): void {
     this.permissionHandler = handler;
   }
 
-  async connect(config: TransportConfig): Promise<void> {
+  async connect(config: TransportConfig, protocol: AcpProtocolPreference): Promise<void> {
+    if (protocol !== 'v1' && protocol !== 'v2') throw new TypeError('Agent protocol must be explicitly set to v1 or v2');
     if (this._status === 'connecting') {
       return;
     }
@@ -230,150 +279,157 @@ export class AcpClient {
       this.disconnect();
     }
     this._transportConfig = config;
-    this.transport = createTransport(config, this.stdioFactory);
+    this.protocolPreference = protocol;
+    this.closeNotified = false;
     this.setStatus('connecting');
+    this._agentInfo = null;
+    this._capabilities = null;
+    this._initialization = null;
+    this._hasSession = false;
+    this.authMethods = [];
 
-    this.transport.onClose?.(() => {
-      this.setStatus('disconnected');
+    const openTransport = async (): Promise<import('../protocol').AcpWireStream> => {
+      // Each connection owns a fresh transport and host process, when used.
+      const previous = this.transport;
+      this.transport = null;
+      previous?.disconnect();
+      const next = createTransport(config, this.stdioFactory);
+      this.transport = next;
+      // The protocol connection drains queued notifications before signalling
+      // close. Do not let a raw transport close race that final drain.
+      next.onError?.((_err) => {
+        if (this.transport === next) this.setStatus('error');
+      });
+      return next.connect();
+    };
+
+    this.connection = new ProtocolConnection({
+      createStream: openTransport,
+      onSessionUpdate: (notification) => {
+        for (const h of this.sessionUpdateHandlers) h(notification);
+      },
+      onSessionEvent: (event) => {
+        for (const h of this.sessionEventHandlers) h(event);
+      },
+      onPermission: (request, signal) => this.handlePermission(request, signal),
+      onClose: () => this.notifyClosed(),
+      services: { host: this.host, agentId: this.agentId, terminalAuth: !!this.terminalAuthFactory && config.type === 'stdio' },
+      protocol,
     });
-
-    this.transport.onError?.((_err) => {
-      this.setStatus('error');
-    });
-
-    let stream: Awaited<ReturnType<AcpTransport['connect']>>;
     try {
-      stream = await this.transport.connect();
+      await this.connection.connect();
     } catch (err) {
+      this.connection?.close();
+      this.transport?.disconnect();
       this.setStatus('error');
       this.transport = null;
+      this.connection = null;
       throw err;
     }
-
-    // Build the client app and register the built-in agent→client handlers
-    // BEFORE connecting (the app-builder API requires handlers up front). The
-    // permission handler delegates to a run-time-replaceable field, so callers
-    // can still setPermissionHandler after connect().
-    const app = client({ name: 'acp-components-client' })
-      .onNotification(methods.client.session.update, (ctx) => {
-        for (const h of this.sessionUpdateHandlers) h(ctx.params);
-      })
-      .onRequest(methods.client.session.requestPermission, (ctx) => this.handlePermission(ctx.params));
-
-    this.connection = app.connect(stream);
-    this.context = this.connection.agent;
-
-    this.connection.closed.then(() => {
-      this.setStatus('disconnected');
-      for (const h of this.closeHandlers) h();
-      this.closeHandlers.clear();
-    }).catch(() => {
-      this.setStatus('disconnected');
-      for (const h of this.closeHandlers) h();
-      this.closeHandlers.clear();
-    });
   }
 
   /**
    * Resolve a `session/request_permission` request. Delegates to the
-   * permission handler if set; otherwise auto-selects the first option
-   * (preserving the legacy behaviour).
+   * permission handler if set; otherwise decline the request.
    */
-  private async handlePermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+  private async handlePermission(params: NormalizedPermissionRequest, signal?: AbortSignal): Promise<PermissionResponse> {
     if (this.permissionHandler) {
-      return this.permissionHandler(params);
+      return this.permissionHandler(params, signal);
     }
     return {
-      outcome: { outcome: 'selected', optionId: params.options[0]?.optionId ?? '' },
+      outcome: { outcome: 'cancelled' },
     };
   }
 
-  async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<InitializeResponse> {
-    if (!this.context) throw new Error('Not connected');
+  async initialize(clientInfo?: Implementation): Promise<InitializeResult> {
+    if (!this.connection) throw new Error('Not connected');
 
     this._clientInfo = clientInfo;
-    this._clientCapabilities = clientCapabilities;
-
-    const req: InitializeRequest = {
-      protocolVersion: 1,
-      clientInfo: clientInfo ?? null,
-      clientCapabilities: clientCapabilities ?? undefined,
-    };
-
-    const res = await this.context.request(methods.agent.initialize, req);
+    const res = await this.connection.initialize(clientInfo);
+    this._initialization = res;
     this._agentInfo = res.agentInfo ?? null;
-    this._capabilities = res.agentCapabilities ?? null;
+    this._capabilities = res.capabilities ?? null;
+    this._hasSession = res.hasSession ?? !!res.capabilities?.sessionCapabilities?.list;
+    this.authMethods = res.authMethods ?? [];
     this.setStatus('connected');
     return res;
   }
 
-  async newSession(cwd: string, mcpServers: NewSessionRequest['mcpServers'] = []): Promise<NewSessionResponse> {
-    if (!this.context) throw new Error('Not connected');
-    return this.context.request(methods.agent.session.new, { cwd, mcpServers });
+  async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
+    return this.requireAdapter().newSession(cwd, mcpServers);
   }
 
-  async forkSession(sessionId: string, cwd: string, mcpServers: ForkSessionRequest['mcpServers'] = []): Promise<ForkSessionResponse> {
-    if (!this.context) throw new Error('Not connected');
-    return this.context.request(methods.agent.session.fork, { sessionId, cwd, mcpServers });
+  async forkSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
+    return this.requireAdapter().forkSession(sessionId, cwd, mcpServers);
   }
 
-  async prompt(sessionId: string, prompt: PromptRequest['prompt']): Promise<PromptResponse> {
-    if (!this.context) throw new Error('Not connected');
-    return this.context.request(methods.agent.session.prompt, { sessionId, prompt });
+  /** V1 resolves on completion; v2 resolves on insertion, independently of activity. */
+  async prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResult> {
+    return this.requireAdapter().prompt(sessionId, prompt);
+  }
+
+  /** Observe session activity, not the outcome of an individual submission. V2 only. */
+  async waitUntilIdle(sessionId: string): Promise<void> {
+    const adapter = this.requireAdapter();
+    if (!adapter.waitUntilIdle) throw new Error('Independent foreground observation requires ACP v2');
+    await adapter.waitUntilIdle(sessionId);
   }
 
   async cancel(sessionId: string): Promise<void> {
-    if (!this.context) throw new Error('Not connected');
-    const params: CancelNotification = { sessionId };
-    await this.context.notify(methods.agent.session.cancel, params);
+    await this.requireAdapter().cancel(sessionId);
   }
 
-  async listSessions(cursor?: string, cwd?: string): Promise<ListSessionsResponse> {
-    if (!this.context) throw new Error('Not connected');
-    const params: ListSessionsRequest = {};
-    if (cursor) params.cursor = cursor;
-    if (cwd) params.cwd = cwd;
-    return this.context.request(methods.agent.session.list, params);
+  async listSessions(cursor?: string, cwd?: string): Promise<SessionPage> {
+    return this.requireAdapter().listSessions(cursor, cwd);
   }
 
-  async loadSession(sessionId: string, cwd: string, mcpServers: LoadSessionRequest['mcpServers'] = []): Promise<LoadSessionResponse> {
-    if (!this.context) throw new Error('Not connected');
-    return this.context.request(methods.agent.session.load, { sessionId, cwd, mcpServers });
+  async loadSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<SessionSetup> {
+    return this.requireAdapter().resumeSession(sessionId, cwd, mcpServers, true);
   }
 
-  async setSessionConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<SetSessionConfigOptionResponse> {
-    if (!this.context) throw new Error('Not connected');
-    const params: SetSessionConfigOptionRequest = { sessionId, configId } as SetSessionConfigOptionRequest;
-    if (typeof value === 'boolean') {
-      (params as Record<string, unknown>).type = 'boolean';
-      (params as Record<string, unknown>).value = value;
-    } else {
-      (params as Record<string, unknown>).value = value;
+  async setSessionConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<SessionSetup> {
+    return this.requireAdapter().setSessionConfigOption(sessionId, configId, value);
+  }
+
+  async closeSession(sessionId: string): Promise<WithMetadata> {
+    return this.requireAdapter().closeSession(sessionId);
+  }
+
+  async deleteSession(sessionId: string): Promise<WithMetadata> {
+    return this.requireAdapter().deleteSession(sessionId);
+  }
+
+  async authenticate(methodId: string): Promise<WithMetadata> {
+    const authMethod = this.authMethods.find((method) => method.id === methodId);
+    if (authMethod && 'type' in authMethod && authMethod.type === 'terminal') {
+      if (!this.terminalAuthFactory) throw new Error('Terminal authentication requires a host process capability');
+      const transport = this._transportConfig;
+      if (!transport || transport.type !== 'stdio') {
+        throw new Error('Terminal authentication requires a stdio agent transport');
+      }
+      const rawEnv = (authMethod as { env?: Record<string, string> | Array<{ name: string; value: string }> }).env;
+      const methodEnv = Array.isArray(rawEnv)
+        ? rawEnv.reduce<Record<string, string>>((result, item) => {
+          result[item.name] = item.value;
+          return result;
+        }, {})
+        : rawEnv ?? {};
+      await this.terminalAuthFactory({
+        command: transport.command,
+        args: [...(transport.args ?? []), ...((authMethod as { args?: string[] }).args ?? [])],
+        env: { ...transport.env, ...methodEnv },
+      });
+      return {};
     }
-    return this.context.request(methods.agent.session.setConfigOption, params);
+    return this.requireAdapter().login(methodId);
   }
 
-  async closeSession(sessionId: string): Promise<CloseSessionResponse> {
-    if (!this.context) throw new Error('Not connected');
-    const params: CloseSessionRequest = { sessionId };
-    return this.context.request(methods.agent.session.close, params);
-  }
-
-  async deleteSession(sessionId: string): Promise<DeleteSessionResponse> {
-    if (!this.context) throw new Error('Not connected');
-    const params: DeleteSessionRequest = { sessionId };
-    return this.context.request(methods.agent.session.delete, params);
-  }
-
-  async authenticate(methodId: string): Promise<AuthenticateResponse> {
-    if (!this.context) throw new Error('Not connected');
-    const params: AuthenticateRequest = { methodId };
-    return this.context.request(methods.agent.authenticate, params);
+  async logout(): Promise<void> {
+    await this.requireAdapter().logout();
   }
 
   async extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (!this.context) throw new Error('Not connected');
-    return this.context.request<Record<string, unknown>, Record<string, unknown>>(method, params);
+    return this.requireAdapter().extMethod(method, params);
   }
 
   /**
@@ -390,7 +446,7 @@ export class AcpClient {
    *   sending.
    */
   async listSkills(cwds?: string[]): Promise<Skill[]> {
-    if (!this.context) throw new Error('Not connected');
+    if (!this.connection) throw new Error('Not connected');
     const params: Record<string, unknown> = {};
     if (cwds && cwds.length > 0) params.cwds = cwds;
     const res = await this.extMethod('_acp/skills/list', params);
@@ -402,20 +458,24 @@ export class AcpClient {
   }
 
   async extNotification(method: string, params: Record<string, unknown>): Promise<void> {
-    if (!this.context) throw new Error('Not connected');
-    await this.context.notify<Record<string, unknown>>(method, params);
+    await this.requireAdapter().extNotification(method, params);
   }
 
   disconnect(): void {
+    const connection = this.connection;
+    connection?.close();
     this.transport?.disconnect();
-    this.connection?.close();
-    // connection.closed handler fires async → setStatus + closeHandlers + clear
-    this.connection = null;
-    this.context = null;
     this.transport = null;
+    this.connection = null;
+    if (!connection) this.notifyClosed();
   }
 
-  async reconnectWithEnv(additionalEnv: Record<string, string>): Promise<InitializeResponse> {
+  private requireAdapter() {
+    if (!this.connection) throw new Error('Not connected');
+    return this.connection.current;
+  }
+
+  async reconnectWithEnv(additionalEnv: Record<string, string>): Promise<InitializeResult> {
     if (!this._transportConfig) throw new Error('Not connected');
     this.disconnect();
     // Reset status so connect() allows reconnection
@@ -428,7 +488,7 @@ export class AcpClient {
     }
     this._transportConfig = config;
 
-    await this.connect(config);
-    return this.initialize(this._clientInfo, this._clientCapabilities);
+    await this.connect(config, this.protocolPreference);
+    return this.initialize(this._clientInfo);
   }
 }

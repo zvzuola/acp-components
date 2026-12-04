@@ -37,8 +37,10 @@ export interface ChatComposerProps {
   onSend: (blocks: ContentBlock[]) => void | Promise<void>;
   /** Called when the cancel button is clicked (shown while `isStreaming`). */
   onCancel?: () => void;
-  /** Show the cancel button instead of send (agent is generating). */
+  /** Show the cancel button while work is active. */
   isStreaming: boolean;
+  /** Keep the send button available alongside cancel for receipt-based submissions. */
+  allowSendWhileStreaming?: boolean;
   /** Disable the whole composer (e.g. no session yet). */
   disabled?: boolean;
   /** Override the textarea placeholder. */
@@ -151,6 +153,7 @@ export function ChatComposer({
   onSend,
   onCancel,
   isStreaming,
+  allowSendWhileStreaming = false,
   disabled = false,
   placeholder,
   promptCapabilities,
@@ -536,7 +539,7 @@ export function ChatComposer({
             >
               <PaperClipOutlined />
             </button>
-            {isStreaming ? (
+            {isStreaming && (
               <button
                 className={styles.acpChatComposerCancel}
                 onClick={onCancel}
@@ -546,7 +549,8 @@ export function ChatComposer({
               >
                 <PauseOutlined />
               </button>
-            ) : (
+            )}
+            {(!isStreaming || allowSendWhileStreaming) && (
               <button
                 className={styles.acpChatComposerSend}
                 onClick={handleSend}

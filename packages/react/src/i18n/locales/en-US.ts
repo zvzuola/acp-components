@@ -22,6 +22,15 @@ export const enUS = {
   // ChatView
   'chat.emptyState': 'Select or create a session to begin',
   'chat.title': 'Chat',
+  'chat.submissions': 'Message submissions',
+  'chat.activityUnconfirmed': 'Agent activity is not confirmed',
+  'submission.pending': 'Sending',
+  'submission.accepted': 'Accepted, awaiting message',
+  'submission.disconnected': 'Disconnected, check before resending',
+  'submission.disconnectedAccepted': 'Accepted before disconnect',
+  'submission.dismiss': 'Dismiss submission status',
+  'submission.failed': 'Not accepted',
+  'submission.cancelled': 'Cancelled before acceptance',
   'chat.scrollToBottom': 'Scroll to bottom',
   'chat.queueAriaLabel': 'Queued messages',
   'chat.dequeueMessage': 'Remove from queue',
@@ -131,6 +140,7 @@ export const enUS = {
   'stopReason.max_turn_requests': 'Reached max turns',
   'stopReason.refusal': 'Request refused',
   'stopReason.cancelled': 'Cancelled',
+  'stopReason.error': 'Agent work failed',
 
   // LoginDialog
   'login.ariaLabel': 'Login required',
@@ -199,6 +209,7 @@ export const enUS = {
   'agentsView.name': 'Name',
   'agentsView.namePlaceholder': 'Agent name',
   'agentsView.transport': 'Transport',
+  'agentsView.protocol': 'ACP version',
   'agentsView.transportUrl': 'URL',
   'agentsView.transportUrlPlaceholder': 'ws://127.0.0.1:3100',
   'agentsView.transportCommand': 'Command',
