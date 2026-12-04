@@ -328,7 +328,8 @@ Capability is expressed by slice / method presence — callers guard with `?.`:
 |-------|---------|----------|
 | `storage` | `storage(name?)` → async KV store (`workspaces`, `agents`, i18n all depend on it) | ✅ always |
 | `fs` | `readDirectory`, `readFileContent`, `writeFileContent?`, `watchFileTree?` | optional |
-| `dialogs` | `openLink`, `openFilePicker`, `notify` | optional |
+| `terminal` | `create(options, context)` returning an output/wait/kill/release handle for ACP v1 | optional |
+| `dialogs` | `openLink`, `openFilePicker`, `notify`, `elicitForm?`, `elicitUrl?`, `completeElicitation?` | optional |
 | `clipboard` | `writeText`, `readText?` | optional |
 | `openExternalEditor` | `(path, line?) => void` — delegates file opening to the host, bypassing the built-in `FileViewer` | optional |
 | `updater` | `state()`, `check()`, `install()` | optional |
@@ -486,7 +487,9 @@ Implement the `Platform` interface and inject it via `<PlatformProvider platform
 
 ### Dynamic Agent Management
 
-Agents can be added or removed at runtime. The `addAgent` / `removeAgent` exposed via `useAcpContext()` are persistence-wrapped — they persist user-added agents to `storage('agents')` and restore them on next launch. Built-in agents (from the `agents` prop) are host-supplied and cannot be removed:
+Use `addAgent` and `removeAgent` from `useAcpContext()` to manage user-added agents at runtime. The provider saves their connection settings in `storage('agents')` and restores them on the next launch. The `agents` prop supplies built-in agents, which users cannot remove.
+
+Persistence saves only `id`, `name`, `protocol`, `transport`, and `clientInfo` for agents using built-in transports. Host services belong to `Platform`, not `AgentConfig`: ACP v1 file operations use `platform.fs`, v1 terminals use `platform.terminal`, and form/URL interactions use optional `platform.dialogs` methods. The React layer exposes only these ACP services to core; handlers and capability declarations are derived automatically for both built-in and restored agents. See the [ACP compatibility guide](docs/ACP_COMPATIBILITY.md).
 
 ```tsx
 const { addAgent, removeAgent } = useAcpContext();

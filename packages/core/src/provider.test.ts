@@ -214,6 +214,24 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('ACP v2 session updates', () => {
+  it('updates the parent association when a child reports idle without a parent mirror', async () => {
+    const { provider, client } = await makeProvider();
+    const notify = (sessionId: string, update: Record<string, unknown>) => {
+      for (const handler of client.onSessionUpdateHandlers) handler({ sessionId, protocolVersion: 2, update });
+    };
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Worker', state: { state: 'running' } });
+    const failure = { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'Child failed', data: { retryable: true } },
+      usage: { totalTokens: 3, inputTokens: 2, outputTokens: 1 }, _meta: { source: 'child' } };
+    notify('child', { sessionUpdate: 'state_update', ...failure });
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual(failure);
+    expect(sessionStore.getState().sessions.get('child')).toMatchObject({ foreground: failure, isStreaming: false, foregroundState: 'idle' });
+    notify(SID, { sessionUpdate: 'subagent_update', sessionId: 'child', state: failure });
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual(failure);
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual(failure);
+    notify('child', { sessionUpdate: 'state_update', state: 'running' });
+    expect(sessionStore.getState().sessions.get(SID)?.subagents.get('child')?.state).toEqual({ state: 'running', _meta: undefined, background: undefined });
+    provider.destroy();
+  });
   it('stores background work, subagents, terminal capabilities and full errors in the domain model', async () => {
     const { provider, client } = await makeProvider();
     const update = (value: Record<string, unknown>) => {
@@ -314,7 +332,7 @@ describe('createAcpProvider — wiring', () => {
     const provider = createAcpProvider({ agents: [{ id: 'v2', name: 'V2', protocol: 'v2',
       transport: { type: 'http', url: 'http://x' } }] });
     await vi.runAllTimersAsync();
-    expect(captured[0].connect).toHaveBeenCalledWith({ type: 'http', url: 'http://x' }, 'v2', undefined, undefined);
+    expect(captured[0].connect).toHaveBeenCalledWith({ type: 'http', url: 'http://x' }, 'v2');
     provider.destroy();
   });
   it('registers the agent in the store and flips ready after init', async () => {

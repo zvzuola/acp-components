@@ -120,6 +120,8 @@ export type {
   Dialogs,
   OpenExternalEditor,
   PlatformSystem,
+  PlatformProcess,
+  PlatformTerminal,
   Updater,
   PlatformProviderProps,
   PlatformMenu,
@@ -132,6 +134,12 @@ export type { SettingsContextValue } from './context/SettingsContext';
 // Re-export types from core for convenience
 export type {
   AcpProtocolPreference,
+  HostRequestContext,
+  HostTerminal,
+  HostTerminalOptions,
+  HostFormRequest,
+  HostUrlRequest,
+  HostElicitationResult,
   Session,
   Message,
   ToolCallState,

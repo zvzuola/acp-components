@@ -1,5 +1,5 @@
 import * as acp from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import type { AuthMethod, ClientCapabilities, ContentBlock, Implementation, SessionSetup, SessionCreated } from '../../types';
+import type { AuthMethod, ContentBlock, Implementation, SessionSetup, SessionCreated } from '../../types';
 import type {
   NormalizedInitializeResult,
   NormalizedPermissionRequest,
@@ -7,16 +7,17 @@ import type {
   ProtocolAdapter,
   SessionEventHandler,
   SessionUpdateHandler,
-  V2ClientOptions,
 } from '../types';
 import { normalizeCapabilities, normalizeCommands, normalizeConfigOptions, normalizeToolCall, normalizeUpdate } from './normalize';
+import type { HostServices } from '../host';
+import { bindHost } from './host';
 
 export interface V2AdapterOptions {
   stream: acp.Stream;
   onSessionUpdate: SessionUpdateHandler;
   onSessionEvent?: SessionEventHandler;
   onPermission: PermissionHandler;
-  clientOptions?: V2ClientOptions;
+  services?: HostServices;
 }
 
 type V2Connection = acp.ClientConnection;
@@ -43,16 +44,6 @@ function normalizeAuthMethods(methods: acp.AuthMethod[] | undefined): AuthMethod
     }
     return { ...method, ...common, type: method.type };
   });
-}
-
-function toV2Capabilities(value: ClientCapabilities | undefined): acp.ClientCapabilities {
-  if (!value) {
-    return {};
-  }
-  return {
-    auth: value.auth ? { terminal: value.auth.terminal ? {} : undefined } : undefined,
-    _meta: value._meta,
-  };
 }
 
 export function toV2McpServers(value: unknown[] | undefined): acp.McpServer[] {
@@ -158,7 +149,7 @@ export class V2Adapter implements ProtocolAdapter {
   readonly version = 2 as const;
   private readonly connection: V2Connection;
   private readonly context: V2Context;
-  private readonly clientOptions?: V2ClientOptions;
+  private readonly clientCapabilities: acp.ClientCapabilities;
   private readonly sessionStates = new Map<string, string>();
   private initializeResponse: acp.InitializeResponse | null = null;
   private readonly pendingPrompts = new Map<string, number>();
@@ -230,8 +221,7 @@ export class V2Adapter implements ProtocolAdapter {
         };
         return options.onPermission(normalized, ctx.signal);
       });
-    this.clientOptions = options.clientOptions;
-    this.clientOptions?.configureApp?.(app);
+    this.clientCapabilities = bindHost(app, options.services ?? { agentId: '' });
     this.connection = app.connect(options.stream);
     this.context = this.connection.agent;
     this.signal.addEventListener('abort', () => {
@@ -252,13 +242,11 @@ export class V2Adapter implements ProtocolAdapter {
     return this.initializeResponse?.capabilities ?? null;
   }
 
-  async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<NormalizedInitializeResult> {
-    const hostCapabilities = this.clientOptions?.capabilities;
-    const auth = { ...toV2Capabilities(clientCapabilities).auth, ...hostCapabilities?.auth };
+  async initialize(clientInfo?: Implementation): Promise<NormalizedInitializeResult> {
     const response = await this.context.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
       info: clientInfo ?? { name: 'acp-components-client', version: '0.1.0' },
-      capabilities: { ...hostCapabilities, auth },
+      capabilities: this.clientCapabilities,
     });
     if (response.protocolVersion !== acp.PROTOCOL_VERSION || !response.info) {
       throw new Error(`Unsupported ACP protocol version in v2 initialize response: ${String(response.protocolVersion)}`);

@@ -1,6 +1,6 @@
 import type {
   AgentCapabilities,
-  ClientCapabilities,
+  AcpHost,
   Implementation,
   InitializeResult,
   ContentBlock,
@@ -18,7 +18,7 @@ import type { Skill } from '../store/skillStore';
 import { ProtocolConnection } from '../protocol';
 import type { AcpProtocolPreference, AcpProtocolVersion, NormalizedPermissionRequest, ProtocolSessionNotification } from '../protocol';
 import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import type { SessionEventHandler, V1ClientOptions, V2ClientOptions } from '../protocol/types';
+import type { SessionEventHandler } from '../protocol/types';
 
 export type { McpServer } from '../types';
 
@@ -154,9 +154,6 @@ export class AcpClient {
   private _initialization: InitializeResult | null = null;
   private _hasSession = false;
   private _clientInfo: Implementation | undefined = undefined;
-  private _clientCapabilities: ClientCapabilities | undefined = undefined;
-  private v2Options?: V2ClientOptions;
-  private v1Options?: V1ClientOptions;
   private protocolPreference: AcpProtocolPreference = 'v1';
 
   private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
@@ -174,6 +171,8 @@ export class AcpClient {
   private stdioFactory: StdioTransportFactory | null = null;
   private terminalAuthFactory: TerminalAuthFactory | null = null;
   private authMethods: import('../types').AuthMethod[] = [];
+
+  constructor(private readonly host: AcpHost = {}, private readonly agentId = '') {}
 
   /**
    * Inject the host stdio transport factory. Called once by the provider before
@@ -271,7 +270,7 @@ export class AcpClient {
     this.permissionHandler = handler;
   }
 
-  async connect(config: TransportConfig, protocol: AcpProtocolPreference, v2?: V2ClientOptions, v1?: V1ClientOptions): Promise<void> {
+  async connect(config: TransportConfig, protocol: AcpProtocolPreference): Promise<void> {
     if (protocol !== 'v1' && protocol !== 'v2') throw new TypeError('Agent protocol must be explicitly set to v1 or v2');
     if (this._status === 'connecting') {
       return;
@@ -280,8 +279,6 @@ export class AcpClient {
       this.disconnect();
     }
     this._transportConfig = config;
-    this.v2Options = v2;
-    this.v1Options = v1;
     this.protocolPreference = protocol;
     this.closeNotified = false;
     this.setStatus('connecting');
@@ -316,8 +313,7 @@ export class AcpClient {
       },
       onPermission: (request, signal) => this.handlePermission(request, signal),
       onClose: () => this.notifyClosed(),
-      v2,
-      v1,
+      services: { host: this.host, agentId: this.agentId, terminalAuth: !!this.terminalAuthFactory && config.type === 'stdio' },
       protocol,
     });
     try {
@@ -345,19 +341,11 @@ export class AcpClient {
     };
   }
 
-  async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<InitializeResult> {
+  async initialize(clientInfo?: Implementation): Promise<InitializeResult> {
     if (!this.connection) throw new Error('Not connected');
 
     this._clientInfo = clientInfo;
-    const effectiveClientCapabilities = this.terminalAuthFactory && this._transportConfig?.type === 'stdio'
-      ? {
-        ...clientCapabilities,
-        auth: { ...clientCapabilities?.auth, terminal: true },
-      }
-      : clientCapabilities;
-    this._clientCapabilities = effectiveClientCapabilities;
-
-    const res = await this.connection.initialize(clientInfo, effectiveClientCapabilities);
+    const res = await this.connection.initialize(clientInfo);
     this._initialization = res;
     this._agentInfo = res.agentInfo ?? null;
     this._capabilities = res.capabilities ?? null;
@@ -501,7 +489,7 @@ export class AcpClient {
     }
     this._transportConfig = config;
 
-    await this.connect(config, this.protocolPreference, this.v2Options, this.v1Options);
-    return this.initialize(this._clientInfo, this._clientCapabilities);
+    await this.connect(config, this.protocolPreference);
+    return this.initialize(this._clientInfo);
   }
 }

@@ -3,7 +3,7 @@ import type { StdioTransportFactory, TerminalAuthFactory } from './client/AcpCli
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
-import type { AgentConfig, ContentBlock, PermissionRequest, PermissionResponse, ToolCallState, ToolCallUpdate } from './types';
+import type { AcpHost, AgentConfig, ContentBlock, PermissionRequest, PermissionResponse, ToolCallState, ToolCallUpdate } from './types';
 import { mergeMetadata } from './protocol/metadata';
 
 function generateMsgId(): string {
@@ -322,6 +322,7 @@ export function createAcpProvider(
   options: MultiAgentProviderOptions,
   stdioFactory: StdioTransportFactory | null = null,
   terminalAuthFactory: TerminalAuthFactory | null = null,
+  host: AcpHost = {},
 ): MultiAgentProviderInstance {
   const { agents = [] } = options;
   const scopedClientRegistry = new Map<string, AcpClient>();
@@ -392,7 +393,7 @@ export function createAcpProvider(
   }
 
   async function connectAgent(config: AgentConfig): Promise<void> {
-    const client = new AcpClient();
+    const client = new AcpClient(host, config.id);
 
     // Inject the host stdio transport factory before connecting so `{ type:
     // 'stdio' }` configs resolve against the host's spawn capability. A null
@@ -423,8 +424,8 @@ export function createAcpProvider(
     });
 
     // Connect and initialize
-    await client.connect(config.transport, config.protocol, config.v2, config.v1);
-    const initRes = await client.initialize(config.clientInfo, config.clientCapabilities);
+    await client.connect(config.transport, config.protocol);
+    const initRes = await client.initialize(config.clientInfo);
 
     acpStore.getState().updateAgent(config.id, {
       agentInfo: client.agentInfo,

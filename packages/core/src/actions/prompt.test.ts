@@ -22,6 +22,15 @@ beforeEach(() => {
 });
 
 describe('sendPrompt', () => {
+  it('reports matching foreground states at v1 prompt start and completion', async () => {
+    let finish!: (result: PromptResponse) => void;
+    const client = { prompt: vi.fn(() => new Promise<PromptResponse>((resolve) => { finish = resolve; })), cancel: vi.fn() };
+    const result = sendPrompt(client as unknown as Parameters<typeof sendPrompt>[0], SID, [textBlock]);
+    expect(sessionStore.getState().sessions.get(SID)).toMatchObject({ isStreaming: true, foregroundState: 'running', foreground: { state: 'running' } });
+    finish({ stopReason: 'end_turn' });
+    await result;
+    expect(sessionStore.getState().sessions.get(SID)).toMatchObject({ isStreaming: false, foregroundState: 'idle', foreground: { state: 'idle' } });
+  });
   it('adds a user message, flips streaming on, then off after success', async () => {
     const res: PromptResponse = { stopReason: 'end_turn', usage: null };
     const client: FakePromptClient = { prompt: vi.fn().mockResolvedValue(res), cancel: vi.fn() };

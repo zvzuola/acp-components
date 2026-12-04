@@ -1,10 +1,11 @@
 import type { ContentBlock, SessionId, SessionInfo, StopReason, ToolCall, ToolCallUpdate, Implementation,
-  AgentCapabilities, AuthMethod, PermissionOption, ClientCapabilities, PlanEntry, PromptResponse, PromptReceipt,
+  AgentCapabilities, AuthMethod, PermissionOption, PlanEntry, PromptResponse, PromptReceipt,
   SessionConfigOption, TerminalPatch } from './domain';
 export type * from './domain';
+export type * from './host';
 export { RequestError } from '@agentclientprotocol/sdk/unstable';
 import type { AcpTransport } from '../transport/types';
-import type { AcpProtocolPreference, AcpProtocolVersion, V1ClientOptions, V2ClientOptions } from '../protocol/types';
+import type { AcpProtocolPreference, AcpProtocolVersion } from '../protocol/types';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -95,9 +96,6 @@ export interface AgentConfig {
   /** Wire protocol used for this agent. No automatic fallback. */
   protocol: AcpProtocolPreference;
   clientInfo?: Implementation;
-  clientCapabilities?: ClientCapabilities;
-  v1?: V1ClientOptions;
-  v2?: V2ClientOptions;
 }
 
 export interface AgentConnection {

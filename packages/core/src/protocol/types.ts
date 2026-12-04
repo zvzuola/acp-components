@@ -1,24 +1,12 @@
 import type * as V1 from '@agentclientprotocol/sdk/unstable';
 import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
-import type { ClientCapabilities, ContentBlock, Implementation, InitializeResult, McpServer, PermissionOption,
+import type { ContentBlock, Implementation, InitializeResult, McpServer, PermissionOption,
   PermissionResponse, PromptResult, SessionCreated, SessionEvent, SessionPage, SessionSetup,
   ToolCallUpdate, WithMetadata } from '../types';
 
 export type AcpProtocolVersion = 1 | 2;
 /** Explicit wire protocol selection; connections never probe or downgrade. */
 export type AcpProtocolPreference = 'v1' | 'v2';
-
-export interface V1ClientOptions {
-  capabilities?: V1.ClientCapabilities;
-  configureApp?: (app: V1.ClientApp) => void;
-}
-
-export interface V2ClientOptions {
-  /** Advertise only the features the host handles. */
-  capabilities?: V2.ClientCapabilities;
-  /** Register host-specific handlers before each v2 connection opens. */
-  configureApp?: (app: V2.ClientApp) => void;
-}
 
 /** The JSON-RPC stream shared by all transports and protocol adapters. */
 export interface AcpWireStream {
@@ -69,7 +57,6 @@ export interface ProtocolAdapter {
 
   initialize(
     clientInfo?: Implementation,
-    clientCapabilities?: ClientCapabilities,
   ): Promise<NormalizedInitializeResult>;
 
   newSession(cwd: string, mcpServers?: McpServer[]): Promise<SessionCreated>;

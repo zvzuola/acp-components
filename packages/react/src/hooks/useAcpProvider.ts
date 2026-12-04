@@ -4,6 +4,7 @@ import { useShallow } from 'zustand/shallow';
 import { createAcpProvider, acpStore } from '@acp-components/core';
 import type { MultiAgentProviderOptions, MultiAgentProviderInstance, AgentConfig, StdioTransportFactory, TerminalAuthFactory } from '@acp-components/core';
 import { usePlatform } from '../context/PlatformContext';
+import { createAcpHost } from '../utils/acpHost';
 
 export function useAcpProvider(options: MultiAgentProviderOptions) {
   const providerRef = useRef<MultiAgentProviderInstance | null>(null);
@@ -13,14 +14,15 @@ export function useAcpProvider(options: MultiAgentProviderOptions) {
   // that can't spawn a child process (e.g. web) omits the slice → `null` →
   // `{ type: 'stdio' }` configs fail fast at connect. The AgentsPanel picker
   // gates `stdio` on the same capability, so the two never disagree.
-  const { process: processSlice } = usePlatform();
+  const platform = usePlatform();
+  const processSlice = platform.process;
   const stdioFactory: StdioTransportFactory | null =
-    processSlice?.createStdioTransport ?? null;
+    processSlice?.createStdioTransport ? (options) => processSlice.createStdioTransport(options) : null;
   const terminalAuthFactory: TerminalAuthFactory | null =
-    processSlice?.runTerminalAuth ?? null;
+    processSlice?.runTerminalAuth ? (options) => processSlice.runTerminalAuth!(options) : null;
 
   if (!providerRef.current) {
-    providerRef.current = createAcpProvider(options, stdioFactory, terminalAuthFactory);
+    providerRef.current = createAcpProvider(options, stdioFactory, terminalAuthFactory, createAcpHost(platform));
   }
 
   useEffect(() => {

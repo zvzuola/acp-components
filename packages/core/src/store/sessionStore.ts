@@ -99,6 +99,34 @@ function createSessionData(): SessionData {
   };
 }
 
+function applyForegroundActivity(data: SessionData, activity: ForegroundActivity): SessionData {
+  const state = activity.state;
+  const error = activity.stopReason === 'error' ? activity.error?.message ?? 'Agent work failed' : undefined;
+  return {
+    ...data,
+    // State metadata belongs to this snapshot, unlike entity metadata patches.
+    foreground: { ...activity },
+    foregroundState: state === 'idle' || state === 'running' || state === 'requires_action' || state === 'unconfirmed' ? state : 'unknown',
+    isStreaming: state === 'running' || state === 'requires_action',
+    foregroundError: data.foreground.state === 'idle' && state === 'idle' ? data.foregroundError
+      : error ?? (state === 'running' ? null : data.foregroundError),
+  };
+}
+
+/** A child's direct report and its parent mirror describe the same snapshot. */
+function withForegroundActivity(sessions: Map<SessionId, SessionData>, sessionId: SessionId, activity: ForegroundActivity | null): Map<SessionId, SessionData> {
+  const next = new Map(sessions);
+  next.set(sessionId, applyForegroundActivity(sessions.get(sessionId) ?? createSessionData(), activity ?? { state: 'unconfirmed' }));
+  for (const [parentId, parent] of next) {
+    const child = parent.subagents.get(sessionId);
+    if (!child) continue;
+    const subagents = new Map(parent.subagents);
+    subagents.set(sessionId, { ...child, state: activity });
+    next.set(parentId, { ...parent, subagents });
+  }
+  return next;
+}
+
 /**
  * Settle every pending permission Promise for a session (reject → `cancelled`),
  * then return the emptied queue so the caller can store it. A bare
@@ -387,30 +415,15 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
-      const next = new Map(s.sessions);
-      next.set(sessionId, {
-        ...data, foregroundState: state, foreground: { ...data.foreground, state },
-        isStreaming: state === 'running' || state === 'requires_action',
-        foregroundError: error !== undefined ? error : state === 'running' ? null : data.foregroundError,
-      });
+      const next = withForegroundActivity(s.sessions, sessionId, { state });
+      if (error !== undefined) next.set(sessionId, { ...next.get(sessionId)!, foregroundError: error });
       return { sessions: next };
     }),
 
   setForegroundActivity: (sessionId, activity) =>
     set((s) => {
-      const data = s.sessions.get(sessionId);
-      if (!data) return s;
-      const state = activity.state;
-      const error = activity.stopReason === 'error' ? activity.error?.message ?? 'Agent work failed' : undefined;
-      const next = new Map(s.sessions);
-      next.set(sessionId, { ...data,
-        foreground: { ...activity, _meta: mergeMetadata(data.foreground._meta, activity._meta) },
-        foregroundState: state === 'idle' || state === 'running' || state === 'requires_action' ? state : 'unknown',
-        isStreaming: state === 'running' || state === 'requires_action',
-        foregroundError: data.foreground.state === 'idle' && state === 'idle' ? data.foregroundError
-          : error ?? (state === 'running' ? null : data.foregroundError),
-      });
-      return { sessions: next };
+      if (!s.sessions.has(sessionId)) return s;
+      return { sessions: withForegroundActivity(s.sessions, sessionId, activity) };
     }),
 
   updateSubagent: (sessionId, subagent) =>
@@ -422,7 +435,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       subagents.set(subagent.sessionId, { ...previous, ...subagent, _meta: mergeMetadata(previous?._meta, subagent._meta) });
       const next = new Map(s.sessions);
       next.set(sessionId, { ...data, subagents });
-      return { sessions: next };
+      return { sessions: subagent.state === undefined ? next : withForegroundActivity(next, subagent.sessionId, subagent.state) };
     }),
 
   retainProtocolUpdate: (sessionId, event) =>
@@ -518,14 +531,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
-  setIsStreaming: (sessionId, v) =>
-    set((s) => {
-      const data = s.sessions.get(sessionId);
-      if (!data) return s;
-      const next = new Map(s.sessions);
-      next.set(sessionId, { ...data, isStreaming: v, foregroundState: v ? 'running' : 'idle' });
-      return { sessions: next };
-    }),
+  setIsStreaming: (sessionId, v) => sessionStore.getState().setForegroundState(sessionId, v ? 'running' : 'idle'),
 
   setStopReason: (sessionId, r, messageId) =>
     set((s) => {

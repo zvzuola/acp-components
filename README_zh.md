@@ -330,7 +330,8 @@ i18n.changeLanguage('zh-CN'); // 切换为中文
 |-------|---------|----------|
 | `storage` | `storage(name?)` → 异步 KV 存储（`workspaces`、`agents`、i18n 均依赖它） | ✅ 始终必需 |
 | `fs` | `readDirectory`、`readFileContent`、`writeFileContent?`、`watchFileTree?` | 可选 |
-| `dialogs` | `openLink`、`openFilePicker`、`notify` | 可选 |
+| `terminal` | `create(options, context)` 返回 ACP v1 终端的输出、等待退出、终止及释放句柄 | 可选 |
+| `dialogs` | `openLink`、`openFilePicker`、`notify`、`elicitForm?`、`elicitUrl?`、`completeElicitation?` | 可选 |
 | `clipboard` | `writeText`、`readText?` | 可选 |
 | `openExternalEditor` | `(path, line?) => void` —— 将文件打开委托给宿主，绕过内置 `FileViewer` | 可选 |
 | `updater` | `state()`、`check()`、`install()` | 可选 |
@@ -488,7 +489,9 @@ class MyCustomTransport implements AcpTransport {
 
 ### 动态 Agent 管理
 
-Agent 可在运行时动态添加或移除。`useAcpContext()` 暴露的 `addAgent` / `removeAgent` 已包装持久化——它们将用户添加的 Agent 持久化到 `storage('agents')` 并在下次启动时恢复。内置 Agent（来自 `agents` prop）由宿主提供，不可移除：
+通过 `useAcpContext()` 的 `addAgent` 和 `removeAgent` 在运行时管理用户添加的 Agent。Provider 将连接配置保存到 `storage('agents')`，并在下次启动时恢复。通过 `agents` prop 提供的内置 Agent 不能由用户移除。
+
+持久化仅保存使用内置传输的 Agent 的 `id`、`name`、`protocol`、`transport` 和 `clientInfo`。宿主能力由 `Platform` 提供，不放在 `AgentConfig` 中：ACP v1 文件操作调用 `platform.fs`，v1 终端操作调用 `platform.terminal`，表单及 URL 交互调用 `platform.dialogs` 的可选方法。React 层只向 core 提供这些 ACP 所需方法，内置和恢复的 Agent 都根据宿主实现自动注册处理器、声明支持能力。详见 [ACP 兼容性说明](docs/ACP_COMPATIBILITY.md)。
 
 ```tsx
 const { addAgent, removeAgent } = useAcpContext();

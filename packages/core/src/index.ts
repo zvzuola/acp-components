@@ -3,8 +3,9 @@ export type { SessionUpdateHandler, PermissionHandler, StdioTransportFactory, Te
 export { HttpTransport, WebSocketTransport } from './transport';
 export type { AcpTransport, AcpWireStream, StdioTransportOptions } from './transport';
 export type { AcpProtocolPreference, AcpProtocolVersion, ProtocolAdapter } from './protocol';
-export type { V1ClientOptions, V2ClientOptions, ProtocolSessionNotification, SessionEventHandler } from './protocol/types';
+export type { ProtocolSessionNotification, SessionEventHandler } from './protocol/types';
 export type * from './types/domain';
+export type * from './types/host';
 export type { PromptResult, PromptSubmission, SubmissionState, ForegroundState } from './types';
 export { acpStore, findWorkspaceBySession } from './store/acpStore';
 export { sessionStore } from './store/sessionStore';

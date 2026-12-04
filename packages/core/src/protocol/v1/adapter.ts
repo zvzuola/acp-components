@@ -25,9 +25,10 @@ import type {
   ProtocolAdapter,
   SessionEventHandler,
   SessionUpdateHandler,
-  V1ClientOptions,
 } from '../types';
-import type { ClientCapabilities, ContentBlock, McpServer, SessionCreated, SessionSetup } from '../../types';
+import type { ContentBlock, McpServer, SessionCreated, SessionSetup } from '../../types';
+import type { HostServices } from '../host';
+import { bindHost } from './host';
 import { normalizeAuth, normalizeCapabilities, normalizeUpdate, toContent, toMcpServers } from './normalize';
 
 export interface V1AdapterOptions {
@@ -35,7 +36,7 @@ export interface V1AdapterOptions {
   onSessionUpdate: SessionUpdateHandler;
   onSessionEvent?: SessionEventHandler;
   onPermission: PermissionHandler;
-  clientOptions?: V1ClientOptions;
+  services?: HostServices;
 }
 
 export class V1Adapter implements ProtocolAdapter {
@@ -43,7 +44,7 @@ export class V1Adapter implements ProtocolAdapter {
   private readonly connection: ClientConnection;
   private readonly context: ClientContext;
   private logoutSupported = false;
-  private readonly clientOptions?: V1ClientOptions;
+  private readonly clientCapabilities: import('@agentclientprotocol/sdk/unstable').ClientCapabilities;
 
   constructor(options: V1AdapterOptions) {
     const app = client({ name: 'acp-components-client' })
@@ -60,8 +61,7 @@ export class V1Adapter implements ProtocolAdapter {
           options: ctx.params.options,
         }, ctx.signal);
       });
-    this.clientOptions = options.clientOptions;
-    this.clientOptions?.configureApp?.(app);
+    this.clientCapabilities = bindHost(app, options.services ?? { agentId: '' });
     this.connection = app.connect(options.stream);
     this.context = this.connection.agent;
   }
@@ -70,12 +70,11 @@ export class V1Adapter implements ProtocolAdapter {
     return this.connection.signal;
   }
 
-  async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<NormalizedInitializeResult> {
+  async initialize(clientInfo?: Implementation): Promise<NormalizedInitializeResult> {
     const request: InitializeRequest = {
       protocolVersion: 1,
       clientInfo: clientInfo ?? null,
-      clientCapabilities: { ...clientCapabilities, ...this.clientOptions?.capabilities,
-        auth: { ...clientCapabilities?.auth, ...this.clientOptions?.capabilities?.auth } },
+      clientCapabilities: this.clientCapabilities,
     };
     const response = await this.context.request(methods.agent.initialize, request);
     if (response.protocolVersion !== 1) {

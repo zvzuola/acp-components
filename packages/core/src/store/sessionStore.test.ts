@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { sessionStore } from './sessionStore';
-import type { Message, ToolCallState, PermissionRequest } from '../types';
+import type { ForegroundActivity, Message, ToolCallState, PermissionRequest } from '../types';
 import type { ContentBlock, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand } from '@agentclientprotocol/sdk';
 
 const SID = 'sess-1';
@@ -35,6 +35,61 @@ function imageBlock(): ContentBlock {
 
 beforeEach(() => {
   resetStore();
+});
+
+describe('sessionStore — foreground snapshots', () => {
+  it('keeps all public state representations in sync for legacy streaming and manual state changes', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.setForegroundActivity(SID, { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'old' }, usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } });
+    store.setIsStreaming(SID, true);
+    expect(getState()).toMatchObject({ isStreaming: true, foregroundState: 'running', foreground: { state: 'running' }, foregroundError: null });
+    expect(getState().foreground).not.toHaveProperty('error');
+    expect(getState().foreground).not.toHaveProperty('usage');
+    store.setIsStreaming(SID, false);
+    expect(getState()).toMatchObject({ isStreaming: false, foregroundState: 'idle', foreground: { state: 'idle' } });
+    store.setForegroundState(SID, 'requires_action');
+    expect(getState()).toMatchObject({ isStreaming: true, foregroundState: 'requires_action', foreground: { state: 'requires_action' } });
+    store.setForegroundState(SID, 'unconfirmed');
+    expect(getState()).toMatchObject({ isStreaming: false, foregroundState: 'unconfirmed', foreground: { state: 'unconfirmed' } });
+  });
+
+  it('replaces snapshot metadata instead of merging or applying null-key deletion', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.setForegroundActivity(SID, { state: 'running', _meta: { old: 1 } });
+    store.setForegroundActivity(SID, { state: 'idle', _meta: { fresh: 2, nullable: null } });
+    expect(getState().foreground._meta).toEqual({ fresh: 2, nullable: null });
+    store.setForegroundActivity(SID, { state: 'running' });
+    expect(getState().foreground._meta).toBeUndefined();
+    store.setForegroundActivity(SID, { state: 'idle', _meta: { next: true } });
+    store.setForegroundActivity(SID, { state: 'running', _meta: null });
+    expect(getState().foreground._meta).toBeNull();
+    store.setForegroundActivity(SID, { state: 'idle', _meta: {} });
+    expect(getState().foreground._meta).toEqual({});
+  });
+
+  it('synchronizes direct child states to parent associations and accepts duplicate mirrors', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.updateSubagent(SID, { sessionId: 'child', title: 'Worker', state: { state: 'running' }, canCancel: true, _meta: { retained: 1 } });
+    expect(sessionStore.getState().sessions.get('child')).toMatchObject({ foregroundState: 'running', isStreaming: true });
+    const failure: ForegroundActivity = { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'failed', data: { retryable: true } },
+      usage: { totalTokens: 3, inputTokens: 2, outputTokens: 1 }, _meta: { snapshot: true } };
+    store.setForegroundActivity('child', failure);
+    expect(getState().subagents.get('child')).toMatchObject({ title: 'Worker', canCancel: true, state: failure, _meta: { retained: 1 } });
+    store.updateSubagent(SID, { sessionId: 'child', state: failure });
+    expect(getState().subagents.get('child')?.state).toEqual(failure);
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual(failure);
+    store.updateSubagent(SID, { sessionId: 'child', description: 'New description' });
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual(failure);
+    store.updateSubagent(SID, { sessionId: 'child', state: { state: 'running' } });
+    expect(getState().subagents.get('child')?.state).toEqual({ state: 'running' });
+    expect(sessionStore.getState().sessions.get('child')?.foreground).toEqual({ state: 'running' });
+    store.updateSubagent(SID, { sessionId: 'child', state: null });
+    expect(getState().subagents.get('child')?.state).toBeNull();
+    expect(sessionStore.getState().sessions.get('child')).toMatchObject({ foregroundState: 'unconfirmed', isStreaming: false, foreground: { state: 'unconfirmed' } });
+  });
 });
 
 describe('sessionStore — lifecycle', () => {

@@ -26,15 +26,6 @@ export interface AgentCapabilities extends WithMetadata {
   providers?: boolean;
 }
 
-/** Host capability settings; protocol-specific extensions can use AgentConfig.v1/v2. */
-export interface ClientCapabilities extends WithMetadata {
-  auth?: { terminal?: boolean } & WithMetadata;
-  /** @deprecated Use AgentConfig.v1.capabilities for client-owned v1 filesystem access. */
-  fs?: WithMetadata & { readTextFile?: boolean; writeTextFile?: boolean };
-  /** @deprecated Use AgentConfig.v1.capabilities for client-owned v1 terminals. */
-  terminal?: boolean;
-}
-
 interface ContentAttributes extends WithMetadata {
   annotations?: (WithMetadata & { audience?: string[] | null; lastModified?: string | null; priority?: number | null }) | null;
 }

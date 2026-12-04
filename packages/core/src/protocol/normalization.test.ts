@@ -1,9 +1,25 @@
 import { describe, expect, it } from 'vitest';
+import type * as v1 from '@agentclientprotocol/sdk/unstable';
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { normalizeCapabilities as normalizeV1Capabilities, normalizeUpdate as normalizeV1Update, toContent, toMcpServers } from './v1/normalize';
 import { normalizeCapabilities as normalizeV2Capabilities, normalizeContent, normalizeToolCall, normalizeUpdate as normalizeV2Update } from './v2/normalize';
 
 describe('protocol-independent domain mapping', () => {
+  it('preserves v1 child outcomes, errors, usage and snapshot metadata', () => {
+    const state: v1.StateUpdate = { state: 'idle', stopReason: 'error',
+      error: { code: -32603, message: 'Worker failed', data: { retryable: true } },
+      usage: { totalTokens: 5, inputTokens: 3, outputTokens: 2, thoughtTokens: 1 }, _meta: { source: 'worker', nullable: null } };
+    expect(normalizeV1Update({ sessionUpdate: 'subagent_update', sessionId: 'child', state }))
+      .toMatchObject({ type: 'subagent', subagent: { sessionId: 'child', state } });
+    const missing = normalizeV1Update({ sessionUpdate: 'subagent_update', sessionId: 'child' });
+    expect(missing.type === 'subagent' && missing.subagent).not.toHaveProperty('state');
+    expect(normalizeV1Update({ sessionUpdate: 'subagent_update', sessionId: 'child', state: null }))
+      .toMatchObject({ subagent: { state: null } });
+    expect(normalizeV1Update({ sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'requires_action', _meta: { waiting: true } } }))
+      .toMatchObject({ subagent: { state: { state: 'requires_action', _meta: { waiting: true } } } });
+    expect(normalizeV1Update({ sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'unknown', _meta: null } }))
+      .toMatchObject({ subagent: { state: { state: 'unknown', _meta: null } } });
+  });
   it('produces the same capability booleans from version-specific shapes', () => {
     const v1 = normalizeV1Capabilities({ sessionCapabilities: { fork: {}, delete: {}, archive: {} }, promptCapabilities: { image: true }, providers: {} });
     const v2 = normalizeV2Capabilities({ session: { fork: {}, delete: {}, archive: {}, prompt: { image: {} } }, providers: {} }, false);

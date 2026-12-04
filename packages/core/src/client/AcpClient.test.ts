@@ -35,8 +35,7 @@ describe('explicit agent protocol', () => {
   });
 
   it.each(['v1', 'v2'] as const)('keeps %s and its handlers when reconnecting with environment changes', async (protocol) => {
-    const configureV1 = vi.fn();
-    const configureV2 = vi.fn();
+    const elicitForm = vi.fn(async () => ({ action: 'cancel' as const }));
     const spawn = vi.fn(() => {
       const outgoing = new TransformStream();
       const incoming = new TransformStream();
@@ -47,17 +46,15 @@ describe('explicit agent protocol', () => {
       cleanups.push(() => peer.close());
       return { connect: async () => ({ readable: incoming.readable, writable: outgoing.writable }), disconnect: () => peer.close() };
     });
-    const client = new AcpClient();
+    const client = new AcpClient({ dialogs: { elicitForm } });
     cleanups.push(() => client.disconnect());
     client.setStdioTransportFactory(spawn);
-    await client.connect({ type: 'stdio', command: 'agent', env: { KEEP: 'yes' } }, protocol,
-      { configureApp: configureV2 }, { configureApp: configureV1 });
+    await client.connect({ type: 'stdio', command: 'agent', env: { KEEP: 'yes' } }, protocol);
     await client.initialize();
     await client.reconnectWithEnv({ TOKEN: 'value' });
     expect(client.protocolVersion).toBe(protocol === 'v1' ? 1 : 2);
     expect(spawn).toHaveBeenCalledTimes(2);
     expect(spawn).toHaveBeenLastCalledWith(expect.objectContaining({ env: { KEEP: 'yes', TOKEN: 'value' } }));
-    expect(protocol === 'v1' ? configureV1 : configureV2).toHaveBeenCalledTimes(2);
-    expect(protocol === 'v1' ? configureV2 : configureV1).not.toHaveBeenCalled();
+    expect(elicitForm).not.toHaveBeenCalled();
   });
 });

@@ -9,6 +9,11 @@ import type {
   FileTreeWatcher,
   StdioTransportOptions,
   AcpTransport,
+  HostFileSystem,
+  HostDialogs,
+  HostTerminal,
+  HostTerminalOptions,
+  HostRequestContext,
 } from '@acp-components/core';
 
 /**
@@ -25,17 +30,15 @@ export interface Updater {
 }
 
 /**
- * File-system slice — shared by the file tree, FileViewer, and (future) ACP
+ * File-system slice — shared by the file tree, FileViewer, and ACP v1
  * read/write callbacks. A read-only host omits `writeFileContent`; a host that
  * cannot watch omits `watchFileTree`.
  */
-export interface FileSystem {
+export interface FileSystem extends HostFileSystem {
   /** Read a directory's direct children. */
   readDirectory(path: string): Promise<FileTreeNode[]>;
-  /** Read a text file's full content. */
-  readFileContent(path: string): Promise<string>;
-  /** Write text content to a file. Optional — hosts may be read-only. */
-  writeFileContent?(path: string, content: string): Promise<void>;
+  // ACP calls inherited read/write methods with request context. Hosts enforce
+  // workspace and permission policy here before accessing native files.
   /**
    * Subscribe to file-tree changes. Watching is per-workspace: the host creates
    * the watcher once, then the caller `subscribe(cwd)`s each workspace as it
@@ -48,7 +51,7 @@ export interface FileSystem {
 /**
  * User-interaction slice — external links, native pickers, notifications.
  */
-export interface Dialogs {
+export interface Dialogs extends HostDialogs {
   /** Open an external URL in the host's default way. */
   openLink(url: string): void;
   /**
@@ -115,6 +118,11 @@ export interface PlatformProcess {
     args?: string[];
     env?: Record<string, string>;
   }): Promise<void>;
+}
+
+/** ACP v1 client-owned terminals. V2 terminals remain agent-owned. */
+export interface PlatformTerminal {
+  create(options: HostTerminalOptions, context: HostRequestContext): Promise<HostTerminal>;
 }
 
 /**
@@ -254,6 +262,8 @@ export interface Platform {
    * guard with `?.`.
    */
   process?: PlatformProcess;
+  /** Optional terminal lifecycle implementation for ACP v1 agent requests. */
+  terminal?: PlatformTerminal;
   /** Native menu bar integration. Optional - web hosts omit it. */
   menu?: PlatformMenu;
 }

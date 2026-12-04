@@ -8,7 +8,7 @@ initialization error so the host can correct the configuration. Reconnection
 preserves the selected version.
 
 For direct clients the required second argument selects the protocol:
-`client.connect(transport, 'v2', v2Options, v1Options)`.
+`client.connect(transport, 'v2')`.
 The Add Agent form offers an ACP version selector and persists that selection.
 Older cached agents without this field are migrated once to explicit `v1`
 configurations; entries with invalid versions are not restored. Host-supplied
@@ -44,11 +44,57 @@ informational updates are retained by kind in `protocolUpdates` (up to 64 kinds)
 not interpreted as a v1 event or an unbounded history. Subscribe to the native
 stream for complete histories such as compaction chunks.
 
-Protocol-specific client declarations and handlers belong under
-`AgentConfig.v1` or `AgentConfig.v2`. The shared `clientCapabilities` contains
-host capability settings; legacy v1 filesystem and terminal flags remain accepted
-but should move to `v1.capabilities`. The native `configureApp` callbacks let the
-host register matching handlers before its connection opens.
+## Platform services
+
+`AgentConfig` is connection data only: it does not contain `clientCapabilities`,
+`v1`, `v2` or `configureApp`. React projects implement host operations in
+`Platform`. The React layer projects only the ACP-facing methods into an
+`AcpHost`; it never passes the complete Platform object into core. The adapter
+automatically registers handlers and advertises only the implemented services.
+
+- ACP v1 file requests call `Platform.fs.readFileContent` / `writeFileContent`.
+  The adapter applies optional one-based line and line-count limits to reads.
+- ACP v1 terminal requests call `Platform.terminal.create` and its returned
+  handle's `output`, `waitForExit`, `kill` and `release` methods. Handles are scoped
+  to their session and released on disconnect.
+- Both protocol versions call `Platform.dialogs.elicitForm` / `elicitUrl` for
+  supported interactions and `completeElicitation` for completion notifications.
+  Unsupported modes are not advertised. Host dialogs must dismiss on abort.
+- Terminal authentication uses `Platform.process.runTerminalAuth` and is
+  advertised only when available for a stdio agent.
+
+ACP v2 files and terminals are agent-owned: the v1 client filesystem/terminal
+RPCs are not registered or advertised on v2 connections.
+
+Requests include `HostRequestContext` (agent/session identity and an AbortSignal)
+so the host can enforce workspace permissions, sandbox policy and cancellation.
+Implementations must validate file access and process execution before invoking
+native APIs. File-viewer reads without ACP context keep their existing behavior.
+
+Framework-agnostic consumers provide these services as `new AcpClient(host,
+agentId)` or the fourth argument of `createAcpProvider(options, stdioFactory,
+terminalAuthFactory, host)`. Core does not import React or Platform types.
+
+Agent persistence stores only connection data (`id`, `name`, `protocol`,
+`transport`, and `clientInfo`). Host capability declarations and `v1`/`v2`
+handler configuration are omitted together, both when saving and when restoring
+older caches. Restored agents use the current Platform services, just like
+built-in agents; no handler functions or capability declarations are persisted.
+Custom transports remain excluded from persistence entirely.
+
+Storage validates connection fields before restoring an agent: stdio requires a
+command and string arguments/environment, HTTP requires an HTTP(S) URL, and
+WebSocket requires a WS(S) URL. Malformed cached entries are skipped; duplicate
+IDs restore only the first valid entry. Sanitized legacy entries are written
+back once. Saving invalid or duplicate configurations fails before overwriting
+the existing cache. Commands, arguments, environment values and HTTP headers
+are preserved as supplied; storage is not a credential vault.
+
+Foreground reports are complete snapshots, including their `_meta`; they are
+not metadata patches. Direct child reports and parent `subagent_update.state`
+mirrors update the same activity in the child store and the parent association.
+An omitted mirrored state is unchanged; `null` clears it to unconfirmed activity.
+V1 child outcomes preserve stop reasons, structured errors and token usage.
 
 The built-in v2 flow handles session creation, listing, replay from the start,
 closing, deletion and capability-gated forking. It applies configuration and
@@ -82,14 +128,10 @@ through the SDK context. The workbench does not provide controls for those metho
 `AcpClient.onSessionUpdate()` exposes native notifications for hosts implementing
 subagent navigation, background work, compaction, cursors or prompt suggestions.
 
-Use `AgentConfig.v2.configureApp` to register typed host handlers before the
-connection opens and `AgentConfig.v2.capabilities` to advertise features the host
-implements. For example, a host with elicitation UI can register
-`methods.client.elicitation.create` and declare its supported elicitation modes.
-The bundled workbench has no elicitation dialog and does not advertise it.
+The bundled workbench has no default elicitation dialog. Implement the optional
+Platform dialog methods to enable the corresponding modes automatically.
 MCP stdio and HTTP declarations are checked against the agent's capabilities.
-The `acp` MCP transport also requires the host to register an MCP-over-ACP
-provider. The workbench does not create one automatically. MCP SSE declarations
+The workbench does not currently provide an MCP-over-ACP provider. MCP SSE declarations
 are only supported when talking to an ACP v1 peer that advertises SSE.
 
 See the [SDK 2.12.0 release](https://github.com/agentclientprotocol/typescript-sdk/releases/tag/v2.12.0)

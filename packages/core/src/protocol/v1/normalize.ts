@@ -1,5 +1,5 @@
-import type * as acp from '@agentclientprotocol/sdk/unstable';
-import type { AgentCapabilities, AuthMethod, ContentBlock, McpServer, SessionUpdate } from '../../types';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import type { AgentCapabilities, AuthMethod, ContentBlock, ForegroundActivity, McpServer, SessionUpdate } from '../../types';
 
 export function normalizeCapabilities(value: acp.AgentCapabilities | undefined): AgentCapabilities | null {
   if (!value) return null;
@@ -51,6 +51,22 @@ export function toMcpServers(servers: McpServer[]): acp.McpServer[] {
   });
 }
 
+function normalizeSubagentState(value: acp.StateUpdate): ForegroundActivity {
+  if (acp.StateUpdate.isIdle(value)) {
+    return {
+      state: value.state,
+      stopReason: value.stopReason,
+      error: acp.IdleStateUpdate.isError(value) ? value.error : undefined,
+      usage: value.usage,
+      _meta: value._meta,
+    };
+  }
+  if (acp.StateUpdate.isRunning(value) || acp.StateUpdate.isRequiresAction(value) || acp.StateUpdate.isUnknown(value)) {
+    return { state: value.state, _meta: value._meta };
+  }
+  return { state: value.state };
+}
+
 export function normalizeUpdate(value: acp.SessionUpdate): SessionUpdate {
   switch (value.sessionUpdate) {
     case 'user_message_chunk': case 'agent_message_chunk': case 'agent_thought_chunk':
@@ -72,7 +88,7 @@ export function normalizeUpdate(value: acp.SessionUpdate): SessionUpdate {
       const { sessionUpdate: _tag, state, capabilities, ...subagent } = value;
       return { type: 'subagent', subagent: { ...subagent,
         ...(capabilities !== undefined && { canCancel: capabilities?.cancel != null }),
-        ...(state !== undefined && { state: state == null ? state : { state: state.state } }),
+        ...(state !== undefined && { state: state === null ? null : normalizeSubagentState(state) }),
       } };
     }
     default: return { type: 'unhandled', name: value.sessionUpdate, data: value };

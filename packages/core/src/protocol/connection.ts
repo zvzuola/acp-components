@@ -1,8 +1,9 @@
-import type { ClientCapabilities, Implementation } from '../types';
+import type { Implementation } from '../types';
+import type { HostServices } from './host';
 import { V1Adapter } from './v1/adapter';
 import { V2Adapter } from './v2/adapter';
 import type { AcpProtocolPreference, AcpProtocolVersion, AcpWireStream, NormalizedInitializeResult,
-  PermissionHandler, ProtocolAdapter, SessionEventHandler, SessionUpdateHandler, V1ClientOptions, V2ClientOptions } from './types';
+  PermissionHandler, ProtocolAdapter, SessionEventHandler, SessionUpdateHandler } from './types';
 
 export interface ProtocolConnectionOptions {
   protocol: AcpProtocolPreference;
@@ -11,8 +12,7 @@ export interface ProtocolConnectionOptions {
   onSessionEvent?: SessionEventHandler;
   onPermission: PermissionHandler;
   onClose?: () => void;
-  v1?: V1ClientOptions;
-  v2?: V2ClientOptions;
+  services?: HostServices;
 }
 
 /** One connection uses exactly the protocol selected by the host. */
@@ -40,18 +40,19 @@ export class ProtocolConnection {
       onSessionUpdate: this.options.onSessionUpdate,
       onSessionEvent: this.options.onSessionEvent,
       onPermission: this.options.onPermission,
+      services: this.options.services,
     };
     const adapter = this.options.protocol === 'v1'
-      ? new V1Adapter({ ...common, clientOptions: this.options.v1 })
-      : new V2Adapter({ ...common, clientOptions: this.options.v2 });
+      ? new V1Adapter(common)
+      : new V2Adapter(common);
     this.adapter = adapter;
     adapter.signal.addEventListener('abort', () => {
       if (this.adapter === adapter) this.options.onClose?.();
     }, { once: true });
   }
 
-  async initialize(clientInfo?: Implementation, clientCapabilities?: ClientCapabilities): Promise<NormalizedInitializeResult> {
-    return this.current.initialize(clientInfo, clientCapabilities);
+  async initialize(clientInfo?: Implementation): Promise<NormalizedInitializeResult> {
+    return this.current.initialize(clientInfo);
   }
 
   get current(): ProtocolAdapter {

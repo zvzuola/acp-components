@@ -9,8 +9,6 @@ const callbacks = () => ({ onSessionUpdate: vi.fn(), onPermission: async () => (
 
 describe('explicit protocol connection', () => {
   it.each(['v1', 'v2'] as const)('creates only the configured %s adapter and connection', async (protocol) => {
-    const configureV1 = vi.fn();
-    const configureV2 = vi.fn();
     const onClose = vi.fn();
     const createStream = vi.fn(async () => {
       const outgoing = new TransformStream();
@@ -22,14 +20,11 @@ describe('explicit protocol connection', () => {
       cleanups.push(() => peer.close());
       return { readable: incoming.readable, writable: outgoing.writable };
     });
-    const connection = new ProtocolConnection({ protocol, createStream, ...callbacks(), onClose,
-      v1: { configureApp: configureV1 }, v2: { configureApp: configureV2 } });
+    const connection = new ProtocolConnection({ protocol, createStream, ...callbacks(), onClose });
     cleanups.push(() => connection.close());
     await connection.connect();
     expect((await connection.initialize()).protocolVersion).toBe(protocol === 'v1' ? 1 : 2);
     expect(createStream).toHaveBeenCalledOnce();
-    expect(protocol === 'v1' ? configureV1 : configureV2).toHaveBeenCalledOnce();
-    expect(protocol === 'v1' ? configureV2 : configureV1).not.toHaveBeenCalled();
     connection.close();
     connection.close();
     expect(onClose).toHaveBeenCalledOnce();
