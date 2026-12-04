@@ -1,6 +1,6 @@
 # acp-components
 
-Production-ready React components and a framework-agnostic core for building [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) clients.
+Production-ready React components and a framework-agnostic core for building clients that support [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) v1 and v2.
 
 [![CI](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml/badge.svg)](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml)
 [![npm core](https://img.shields.io/npm/v/@acp-components/core?label=core)](https://www.npmjs.com/package/@acp-components/core)
@@ -28,6 +28,7 @@ Open `http://localhost:5173`. This starts both the WebSocket bridge and the Vite
 
 ## Features
 
+- **ACP v1 and v2** — Connect to agents using either protocol through a shared client and UI. Explicitly select `protocol: 'v1'` or `'v2'` per agent; versions can coexist, without automatic probing or fallback. ACP v2 remains experimental.
 - **Multi-Agent** — Connect to multiple ACP agents simultaneously, each with independent transport, capabilities, and session management. User-added agents are persisted to `storage('agents')` and restored on next launch; built-in (host-supplied) agents are never user-removable
 - **Multi-Workspace** — Organize sessions by working directory (cwd); switch between workspaces seamlessly. Workspace list is persisted to `storage('workspaces')` via the built-in `<PlatformWorkspacesAuto>` driver
 - **Multi-Session** — Run and view multiple sessions side-by-side in resizable split panes; each session has fully isolated state (messages, streaming, tool calls, permissions). Per-session chunk batching keeps concurrent streams independent
@@ -124,6 +125,23 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 ```
 
 `WorkbenchShell` owns the active-view state and the built-in nav (New Session, Skills). It defaults to the New Session view on first launch and flips back to the session view as soon as a session becomes active. Directory picking inside `SessionList` is driven by `usePlatform().dialogs?.openFilePicker()` — no `onBrowse` prop needed.
+
+### ACP Protocol Versions
+
+Every agent must explicitly set `protocol: 'v1'` or `protocol: 'v2'` to match the agent endpoint. Different agents can use different versions in the same workbench. The client does not detect or downgrade versions; a mismatch is reported as an initialization error.
+
+```tsx
+import type { AgentConfig } from '@acp-components/core';
+
+const agent: AgentConfig = {
+  id: 'v2-agent',
+  name: 'ACP v2 Agent',
+  protocol: 'v2',
+  transport: { type: 'websocket', url: 'ws://localhost:3100' },
+};
+```
+
+ACP v1 `prompt()` resolves when a turn completes. ACP v2 `prompt()` returns a message-insertion receipt; foreground activity is reported separately. ACP v2 is experimental, and optional features depend on the agent's advertised capabilities. See the [ACP compatibility guide](docs/ACP_COMPATIBILITY.md) for lifecycle details and support boundaries.
 
 ### Multi-Agent Example
 

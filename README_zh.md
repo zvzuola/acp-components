@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-用于构建 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 客户端的生产级 React 组件库与框架无关核心。
+用于构建支持 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) v1 和 v2 协议客户端的生产级 React 组件库与框架无关核心。
 
 [![CI](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml/badge.svg)](https://github.com/zvzuola/acp-components/actions/workflows/ci.yml)
 [![npm core](https://img.shields.io/npm/v/@acp-components/core?label=core)](https://www.npmjs.com/package/@acp-components/core)
@@ -30,6 +30,7 @@ pnpm dev:all
 
 ## 特性
 
+- **ACP v1 和 v2** — 通过统一的客户端和 UI 连接两种协议的 Agent。每个 Agent 显式指定 `protocol: 'v1'` 或 `'v2'`，不同版本可同时使用，不自动探测或回退。ACP v2 目前仍为实验性协议。
 - **多 Agent 支持** — 同时连接多个 ACP Agent，每个 Agent 拥有独立的传输层、能力和会话管理。用户添加的 Agent 会持久化到 `storage('agents')` 并在下次启动时恢复；内置（宿主提供的）Agent 不可被用户移除
 - **多工作区支持** — 按工作目录（cwd）组织会话，可无缝切换工作区。工作区列表通过内置的 `<PlatformWorkspacesAuto>` 驱动持久化到 `storage('workspaces')`
 - **多会话支持** — 并发运行多个会话并在可拖拽的分割窗格中并排查看；每个会话拥有完全隔离的状态（消息、流式、工具调用、权限）。按会话分批聚合让并发流互不干扰
@@ -126,6 +127,23 @@ ReactDOM.createRoot(document.getElementById('root')!).render(<App />);
 ```
 
 `WorkbenchShell` 持有当前视图状态及内置导航（New Session、Skills）。首次启动默认进入 New Session 视图，一旦有会话激活即自动切回会话视图。`SessionList` 内部的目录选择由 `usePlatform().dialogs?.openFilePicker()` 驱动——无需 `onBrowse` prop。
+
+### ACP 协议版本
+
+每个 Agent 必须显式设置 `protocol: 'v1'` 或 `protocol: 'v2'`，与目标 Agent 的协议版本一致。同一工作台中的不同 Agent 可以使用不同版本。客户端不会自动检测或降级，版本不匹配时会返回初始化错误。
+
+```tsx
+import type { AgentConfig } from '@acp-components/core';
+
+const agent: AgentConfig = {
+  id: 'v2-agent',
+  name: 'ACP v2 Agent',
+  protocol: 'v2',
+  transport: { type: 'websocket', url: 'ws://localhost:3100' },
+};
+```
+
+ACP v1 的 `prompt()` 在本轮执行结束后返回；ACP v2 的 `prompt()` 返回消息插入回执，前台工作状态独立上报。ACP v2 目前仍为实验性协议，可选功能取决于 Agent 声明的能力。生命周期细节及支持范围见 [ACP 兼容性说明](docs/ACP_COMPATIBILITY.md)。
 
 ### 多 Agent 示例
 
